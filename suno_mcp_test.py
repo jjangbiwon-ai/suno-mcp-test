@@ -13,7 +13,7 @@ import streamlit as st
 BASE = 'https://studio-api-prod.suno.com/api/v2/external/oauth'
 CALLBACK = 'https://jjangbiwon-suno-test.streamlit.app/'
 RESOURCE = 'https://api.suno.com/mcp'
-SCOPE = 'api:v0 library:read profile:read library:write credits:spend'
+SCOPE = 'api:v0 library:read profile:read library:write credits:spend offline_access'
 KNOWN_SCOPES = {'api:v0','credits:spend','download','library:read','library:search','library:write','offline_access','profile:read','read_profile','read_music','generate_music','create:generate','create:read','create:search','create:playback','profile:write','create:upload','catalog:read','catalog:sync','catalog:link','studio:write','telemetry:write','session:create'}
 KNOWN_ERRORS = {'invalid_token','insufficient_scope','invalid_request','unauthorized','access_denied','invalid_client','invalid_grant','invalid_scope','authentication_required','forbidden','unauthorized_client'}
 
@@ -44,7 +44,68 @@ def auth_diagnostic(response):
 def pending_store():
     return {}, threading.Lock()
 
-def list_mcp_tools(token, usage=False, tool_name=None, arguments=None):
+class TokenRejected(ValueError):
+    pass
+
+def remember_token(data, client_id, previous_refresh=None):
+    token = data.get('access_token')
+    if not isinstance(token, str) or not token:
+        raise ValueError('Missing access token')
+    if str(data.get('token_type', 'Bearer')).lower() != 'bearer':
+        raise ValueError('Unsupported token type')
+    lifetime = data.get('expires_in')
+    valid_lifetime = type(lifetime) in (int, float) and 0 < lifetime <= 31536000
+    st.session_state['suno_access_token'] = token
+    st.session_state['suno_token_client'] = client_id
+    st.session_state['suno_token_lifetime'] = lifetime if valid_lifetime else None
+    st.session_state['suno_expires_at'] = time.monotonic() + lifetime if valid_lifetime else None
+    refresh = data.get('refresh_token') or previous_refresh
+    st.session_state['suno_refresh_token'] = refresh if isinstance(refresh, str) and refresh else None
+    if 'scope' in data:
+        st.session_state['suno_granted_scope'] = safe_scopes(data['scope'])
+    st.session_state['suno_requested_scope'] = SCOPE
+    st.session_state['suno_auth_ok'] = True
+
+def clear_auth():
+    for key in ('suno_access_token','suno_refresh_token','suno_token_client','suno_expires_at','suno_auth_ok','suno_granted_scope','suno_requested_scope','suno_token_lifetime','usage_result','tool_list_result','preview_results','selected_clip','login_url_scope_v7_generation','refresh_status'):
+        st.session_state.pop(key, None)
+
+def refresh_access():
+    refresh = st.session_state.get('suno_refresh_token')
+    client = st.session_state.get('suno_token_client')
+    if not refresh or not client:
+        st.warning('갱신 토큰이 없습니다. 수노에 다시 로그인하세요.')
+        raise ValueError('Refresh unavailable')
+    try:
+        r = requests.post(BASE+'/token/', data={'grant_type':'refresh_token','client_id':client,'refresh_token':refresh,'resource':RESOURCE}, headers={'Accept':'application/json'}, timeout=(8,20), allow_redirects=False)
+        st.write('토큰 갱신 HTTP 응답:', r.status_code)
+        if r.status_code != 200:
+            raise ValueError('Refresh rejected')
+        remember_token(r.json(), client, previous_refresh=refresh)
+        st.session_state['refresh_status'] = '자동 갱신 성공'
+        st.success('인증 토큰 갱신 성공')
+        return st.session_state['suno_access_token']
+    except (requests.RequestException, ValueError, TypeError, AttributeError):
+        st.session_state['refresh_status'] = '갱신 실패 — 다시 로그인 필요'
+        st.warning('갱신 실패. 인증 정보 지우기 / 다시 로그인을 이용하세요.')
+        raise ValueError('Refresh failed') from None
+
+def current_token():
+    expiry = st.session_state.get('suno_expires_at')
+    if expiry is not None and expiry-time.monotonic() <= 60:
+        return refresh_access()
+    return st.session_state['suno_access_token']
+
+def list_mcp_tools(token=None, usage=False, tool_name=None, arguments=None):
+    # This build only permits read-only MCP calls, so one retry cannot create songs.
+    if tool_name not in (None, 'audio-retrieve'):
+        raise ValueError('Read-only build')
+    try:
+        return _list_mcp_tools(current_token(), usage, tool_name, arguments)
+    except TokenRejected:
+        return _list_mcp_tools(refresh_access(), usage, tool_name, arguments)
+
+def _list_mcp_tools(token, usage=False, tool_name=None, arguments=None):
     headers = {'Authorization': 'Bearer '+token, 'Accept': 'application/json, text/event-stream', 'Content-Type': 'application/json'}
     def rpc(method, params=None, request_id=None):
         payload = {'jsonrpc':'2.0','method':method}
@@ -57,6 +118,8 @@ def list_mcp_tools(token, usage=False, tool_name=None, arguments=None):
             if r.status_code not in (200, 202, 204):
                 if r.status_code in (401, 403):
                     auth_diagnostic(r)
+                if r.status_code == 401:
+                    raise TokenRejected('HTTP 401')
                 raise ValueError(f'HTTP {r.status_code}')
             if method == 'initialize' and r.headers.get('Mcp-Session-Id'):
                 headers['Mcp-Session-Id'] = r.headers['Mcp-Session-Id']
@@ -163,7 +226,7 @@ st.markdown("""<style>
 .stButton button, .stLinkButton a {width:100%;}
 </style>""", unsafe_allow_html=True)
 st.markdown('### 🎵 Suno MCP 연결 테스트')
-st.caption('8단계 · 음악 조회 및 미리듣기 검증')
+st.caption('8단계 · 인증 자동 갱신 및 음악 조회')
 password = st.secrets.get('SUNO_TEST_PASSWORD', '')
 if not isinstance(password, str) or len(password) < 12:
     st.error('기존 SUNO_TEST_PASSWORD 설정을 확인하세요.')
@@ -196,34 +259,35 @@ if 'code' in st.query_params or 'error' in st.query_params:
             r = requests.post(BASE+'/token/', data={'grant_type':'authorization_code','client_id':item['client_id'],'code':code,'code_verifier':item['verifier'],'redirect_uri':CALLBACK,'resource':RESOURCE}, headers={'Accept':'application/json'}, timeout=(8,20), allow_redirects=False)
             st.write('토큰 발급 HTTP 응답:', r.status_code)
             if r.status_code == 200 and r.json().get('access_token'):
-                token_data = r.json()
-                st.session_state['suno_access_token'] = token_data['access_token']
-                st.session_state['suno_granted_scope'] = safe_scopes(token_data.get('scope'))
-                token_type = token_data.get('token_type', '')
-                st.session_state['suno_token_type'] = 'Bearer' if isinstance(token_type, str) and token_type.lower() == 'bearer' else ('미제공' if not token_type else '기타 유형')
-                lifetime = token_data.get('expires_in')
-                st.session_state['suno_token_lifetime'] = lifetime if type(lifetime) in (int, float) and 0 <= lifetime <= 31536000 else None
-                st.session_state['suno_requested_scope'] = SCOPE
-                st.session_state['suno_auth_ok'] = True
+                remember_token(r.json(), item['client_id'])
             else:
                 st.error('토큰 발급 실패. 응답 본문은 보안상 표시하지 않습니다.')
         except (requests.RequestException, ValueError, TypeError, AttributeError):
             st.error('토큰 발급 응답 확인 실패. 재시도하려면 새 로그인 링크를 준비하세요.')
 
 if st.session_state.get('suno_auth_ok') and st.session_state.get('suno_requested_scope') != SCOPE:
-    st.session_state.pop('suno_access_token', None)
-    st.session_state.pop('suno_auth_ok', None)
-    st.session_state.pop('usage_result', None)
-    st.session_state.pop('tool_list_result', None)
+    clear_auth()
 if st.session_state.get('suno_auth_ok'):
     with st.expander('01. 수노 연결 상태 · 완료'):
         st.success('수노 OAuth 인증 완료')
         st.write('요청 권한:', SCOPE)
         st.write('승인 권한:', st.session_state.get('suno_granted_scope', '미제공'))
         st.write('발급 시 유효기간(초):', st.session_state.get('suno_token_lifetime'))
+        expiry = st.session_state.get('suno_expires_at')
+        remaining = max(0, int(expiry-time.monotonic())) if expiry is not None else None
+        st.write('남은 유효시간:', f'{remaining//60}분 {remaining%60}초' if remaining is not None else '미제공')
+        st.caption('남은 시간은 화면 실행 시점 기준입니다. 기능 실행 전에 만료 60초 이내이면 자동 갱신합니다.')
+        has_refresh = bool(st.session_state.get('suno_refresh_token'))
+        st.write('갱신 토큰 발급:', '있음' if has_refresh else '없음')
+        if st.session_state.get('refresh_status'):
+            st.write('갱신 상태:', st.session_state['refresh_status'])
+        if st.button('인증 토큰 갱신 테스트', disabled=not has_refresh):
+            try:
+                refresh_access()
+            except ValueError:
+                pass
         if st.button('인증 정보 지우기 / 다시 로그인'):
-            for key in ('suno_access_token','suno_auth_ok','usage_result','tool_list_result','login_url_scope_v7_generation'):
-                st.session_state.pop(key, None)
+            clear_auth()
             st.rerun()
     with st.expander('02. MCP 기능 목록 조회'):
         if st.button('기능 목록 조회', key='list_tools'):
@@ -344,7 +408,7 @@ if not client_id:
     if st.button('클라이언트 ID 다시 등록 (한 번만)', disabled=st.session_state.get('registration_attempted_v4',False)):
         st.session_state['registration_attempted_v4'] = True
         try:
-            r = requests.post(BASE+'/register/', json={'client_name':'Music Video Maker MCP Test','redirect_uris':[CALLBACK],'grant_types':['authorization_code'],'response_types':['code'],'token_endpoint_auth_method':'none'}, headers={'Accept':'application/json'}, timeout=(8,20), allow_redirects=False)
+            r = requests.post(BASE+'/register/', json={'client_name':'Music Video Maker MCP Test','redirect_uris':[CALLBACK],'grant_types':['authorization_code','refresh_token'],'response_types':['code'],'token_endpoint_auth_method':'none'}, headers={'Accept':'application/json'}, timeout=(8,20), allow_redirects=False)
             if r.status_code in (200,201) and r.json().get('client_id') and not r.json().get('client_secret'):
                 st.session_state['registered_client_id'] = r.json()['client_id']
                 st.rerun()
@@ -370,4 +434,4 @@ if st.button('수노 로그인 링크 준비', type='primary'):
 if st.session_state.get('login_url_scope_v7_generation'):
     st.link_button('수노 공식 로그인 및 연결 승인', st.session_state['login_url_scope_v7_generation'])
     st.caption('10분 이내에 수노 공식 화면에서 승인하세요. 돌아온 화면에서 관리자 암호를 다시 입력할 수 있습니다. 서버가 재시작하면 새 링크가 필요합니다.')
-st.caption('기존 인증 권한을 유지합니다. 이번 버전에는 신규 음악 생성 및 다운로드 실행 버튼이 없습니다.')
+st.caption('offline_access 권한을 추가합니다. 기존 클라이언트가 갱신을 지원하지 않으면 재등록 검토가 필요합니다. 신규 음악 생성 및 다운로드는 실행하지 않습니다.')
