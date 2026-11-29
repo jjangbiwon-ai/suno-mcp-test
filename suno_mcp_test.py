@@ -67,7 +67,7 @@ def remember_token(data, client_id, previous_refresh=None):
     st.session_state['suno_auth_ok'] = True
 
 def clear_auth():
-    for key in ('suno_access_token','suno_refresh_token','suno_token_client','suno_expires_at','suno_auth_ok','suno_granted_scope','suno_requested_scope','suno_token_lifetime','usage_result','tool_list_result','preview_results','selected_clip','login_url_scope_v7_generation','refresh_status','download_result','download_clip'):
+    for key in ('suno_access_token','suno_refresh_token','suno_token_client','suno_expires_at','suno_auth_ok','suno_granted_scope','suno_requested_scope','suno_token_lifetime','usage_result','tool_list_result','preview_results','selected_clip','login_url_scope_v7_generation','refresh_status','download_result','download_clip','generation_result','generation_attempt','batch_ids','library_result','alignment_result','alignment_clip'):
         st.session_state.pop(key, None)
 
 def refresh_access():
@@ -97,12 +97,14 @@ def current_token():
     return st.session_state['suno_access_token']
 
 def list_mcp_tools(token=None, usage=False, tool_name=None, arguments=None):
-    # No generation or credit-confirming downloads are permitted in this build.
-    if tool_name not in (None, 'audio-retrieve', 'audio-download') or (tool_name == 'audio-download' and (arguments or {}).get('confirm') is not False):
+    # Creation is explicit and never automatically retried. Downloads never confirm credit spending.
+    if tool_name not in (None, 'audio-retrieve', 'audio-download', 'library-list', 'audio-create') or (tool_name == 'audio-download' and (arguments or {}).get('confirm') is not False):
         raise ValueError('Read-only build')
     try:
         return _list_mcp_tools(current_token(), usage, tool_name, arguments)
     except TokenRejected:
+        if tool_name == 'audio-create':
+            raise
         return _list_mcp_tools(refresh_access(), usage, tool_name, arguments)
 
 def _list_mcp_tools(token, usage=False, tool_name=None, arguments=None):
@@ -180,7 +182,7 @@ def safe_usage(value):
     return value
 
 # Existing test clips can be recovered after a Streamlit restart without creating music.
-# IDs are entered by the administrator, not embedded in public source.
+# IDs are obtained from the generation response or authenticated library.
 def unpack_result(result):
     data = result.get('structuredContent')
     if data is not None:
@@ -232,12 +234,13 @@ st.markdown("""<style>
 .stButton button[kind="primary"], .stButton button[data-testid="stBaseButton-primary"] {background:#C52635 !important;color:white !important;border-color:#C52635 !important;}
 .stButton button[kind="primary"] p, .stButton button[data-testid="stBaseButton-primary"] p {color:white !important;font-weight:700 !important;}
 .stButton button[kind="primary"]:disabled, .stButton button[data-testid="stBaseButton-primary"]:disabled {opacity:0.5;}
+.st-key-song_pick_1 button, .st-key-song_pick_2 button {background:#5900B8 !important;border-color:#5900B8 !important;}
 .st-key-song_confirmed_1 button, .st-key-song_confirmed_2 button {background:#16843D !important;border-color:#16843D !important;}
 .st-key-song_confirmed_1 button p, .st-key-song_confirmed_2 button p {color:white !important;font-weight:700 !important;}
 
 </style>""", unsafe_allow_html=True)
 st.markdown('<h3 style="color:#C00000;text-align:center;font-weight:800;font-size:20px;margin:0">🎵 AI 자동 뮤직비디오 제작기</h3><p style="color:#003399;text-align:center;font-weight:700;font-size:14px">원클릭으로 완성하는 나만의 뮤직비디오</p>', unsafe_allow_html=True)
-st.caption('9단계 · 한 곡 선택 및 MP3 음원 가져오기')
+st.caption('9단계 · 노래 ID 자동 연결 및 MP3 가져오기')
 password = st.secrets.get('SUNO_TEST_PASSWORD', '')
 if not isinstance(password, str) or len(password) < 12:
     st.error('기존 SUNO_TEST_PASSWORD 설정을 확인하세요.')
@@ -344,26 +347,88 @@ if st.session_state.get('suno_auth_ok'):
                             data.append({'notice':'비정형 텍스트 응답은 보안상 생략했습니다.'})
             st.json(safe_usage(data))
     with st.expander('04. AI 음악 자동 생성'):
-        st.info('7단계 음악 생성 성공. 이번 단계에서는 중복 차감을 방지하기 위해 신규 음악 생성을 잠갔습니다.')
+        st.caption('수노 V6-mini · 자동 작사·작곡 · 요청 1회당 2곡')
+        title = st.text_input('노래 제목', '인생길에서 만난 당신', max_chars=100)
+        genre = st.selectbox('장르', ['한국형 감성 트로트 발라드','트로트','발라드','포크','댄스','팝'])
+        vocal = st.selectbox('보컬 분위기', ['남성 중저음','여성 감성 보컬','자동 선택'])
+        duration = st.selectbox('목표 재생시간', [210,90,330], format_func=lambda x: {210:'3~4분',90:'1~2분',330:'5~6분'}[x])
+        description = st.text_area('노래 주제', '오랜 세월 함께한 사람에게 전하는 감사와 사랑, 따뜻하고 애절한 한국어 가사', max_chars=1500)
+        st.warning('새 노래 생성 시 수노 크레딧이 차감됩니다. 기존 노래 테스트는 05번에서 불러오세요.')
+        grant = st.session_state.get('suno_granted_scope','')
+        can_spend = bool(re.search(r'(?<![\w:])credits:spend(?![\w:])', grant))
+        agreed = st.checkbox('크레딧 사용에 동의하고 1회 생성합니다.')
+        previous = st.session_state.get('generation_attempt')
+        if st.button('수노 노래 2곡 생성', type='primary', disabled=not agreed or not can_spend or bool(previous) or not title.strip() or not description.strip()):
+            params = {'title':title.strip(),'description':f'한국어 노래. 제목: {title.strip()}. 장르: {genre}. 보컬: {vocal}. 주제: {description.strip()}', 'duration':duration, 'duration_strict':False, 'model':'v6-mini', 'idempotency_key':secrets.token_hex(24)}
+            st.session_state['generation_attempt'] = {'state':'submitted'}
+            try:
+                with st.spinner('수노에 음악 생성 요청 중…'):
+                    result = list_mcp_tools(tool_name='audio-create', arguments=params)
+                st.session_state['generation_result'] = result
+                raw = next((v for v in find_values(unpack_result(result),'clip_ids') if isinstance(v,list)), [])
+                new_ids = list(dict.fromkeys(x for x in raw if valid_clip_id(x)))
+                if not result.get('isError') and len(new_ids) == 2:
+                    st.session_state['batch_ids'] = new_ids
+                    for key in ('preview_results','selected_clip','download_result','download_clip','alignment_result','alignment_clip'):
+                        st.session_state.pop(key,None)
+                    st.session_state['generation_attempt']['state'] = 'response'
+                    st.success('두 곡 생성 요청 완료 · ID 자동 연결')
+                else:
+                    st.warning('생성 결과를 확정하지 못했습니다. 재요청하지 말고 라이브러리를 확인하세요.')
+            except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError):
+                st.session_state['generation_attempt']['state'] = 'unknown'
+                st.error('생성 응답 확인 실패. 중복 차감 방지를 위해 다시 요청하지 않습니다. 라이브러리를 확인하세요.')
+        if st.session_state.get('generation_attempt'):
+            st.caption('이번 세션의 추가 생성 요청은 잠겼습니다.')
         st.link_button('🎵 SUNO 홈페이지 바로가기', 'https://suno.com/')
         st.link_button('🎧 SUNO 라이브러리 바로가기', 'https://suno.com/library')
     with st.expander('05. 음악 조회 및 미리듣기'):
-        st.caption('기존 두 곡을 조회합니다. 신규 음악 생성 및 다운로드는 하지 않습니다.')
-        old_ids = list(find_values(unpack_result(st.session_state.get('generation_result') or {}), 'clip_ids'))
-        recovered = next((v for v in old_ids if isinstance(v,list)), [])
-        first = st.text_input('첫 번째 노래 ID', value=recovered[0] if len(recovered)>0 else '', key='step8_id1').strip()
-        second = st.text_input('두 번째 노래 ID', value=recovered[1] if len(recovered)>1 else '', key='step8_id2').strip()
-        ids = [first, second]
-        valid = all(valid_clip_id(x) for x in ids) and first != second
-        if st.button('두 곡 상태 및 가사 조회', type='primary', disabled=not valid):
-            st.session_state['preview_results'] = {}
-            st.session_state.pop('selected_clip', None)
-            for key in ('download_result','download_clip','alignment_result','alignment_clip'):
-                st.session_state.pop(key,None)
+        st.caption('새로 생성한 노래 ID는 자동 연결됩니다. 기존 노래도 ID 입력 없이 불러올 수 있습니다.')
+        if st.button('기존 노래 불러오기', key='recover_library'):
+            try:
+                result = list_mcp_tools(tool_name='library-list', arguments={'limit':20})
+                if result.get('isError'):
+                    st.error('라이브러리 조회 오류')
+                else:
+                    st.session_state['library_result'] = unpack_result(result)
+            except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError):
+                st.error('라이브러리 조회 실패. 인증 및 진단 정보를 확인하세요.')
+        def library_clips(value):
+            if isinstance(value,dict):
+                if valid_clip_id(value.get('id')) and isinstance(value.get('title'),str):
+                    yield value
+                else:
+                    for child in value.values():
+                        yield from library_clips(child)
+            elif isinstance(value,list):
+                for child in value:
+                    yield from library_clips(child)
+        available = {x['id']:x for x in library_clips(st.session_state.get('library_result',[]))}
+        if available:
+            options = list(available)
+            def label_song(x):
+                item = available[x]
+                d = item.get('duration')
+                length = f'{int(d)//60}분 {int(d)%60}초' if isinstance(d,(float,int)) and d>=0 else '시간 미제공'
+                return f'{options.index(x)+1}. {item["title"]} · {length}'
+            picks = st.multiselect('불러올 기존 노래 (최대 2곡)', options, default=options[:2], max_selections=2, format_func=label_song)
+            if st.button('선택한 기존 노래 연결', disabled=not picks, key='connect_library'):
+                if picks != st.session_state.get('batch_ids'):
+                    for key in ('preview_results','selected_clip','download_result','download_clip','alignment_result','alignment_clip'):
+                        st.session_state.pop(key,None)
+                    st.session_state['batch_ids'] = picks
+        elif 'library_result' in st.session_state:
+            st.info('라이브러리에서 조회 가능한 노래를 찾지 못했습니다.')
+        ids = [x for x in st.session_state.get('batch_ids',[]) if valid_clip_id(x)]
+        if ids:
+            st.success(f'노래 {len(ids)}곡 자동 연결 완료')
+        else:
+            st.info('04번에서 생성하거나 기존 노래 불러오기를 이용하세요.')
+        if st.button('노래 상태 및 가사 조회', type='primary', disabled=not ids):
+            results = st.session_state.setdefault('preview_results',{})
             for clip_id in ids:
                 try:
-                    result = list_mcp_tools(st.session_state['suno_access_token'], tool_name='audio-retrieve', arguments={'id':clip_id})
-                    st.session_state['preview_results'][clip_id] = result
+                    results[clip_id] = list_mcp_tools(tool_name='audio-retrieve', arguments={'id':clip_id})
                 except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError):
                     st.error('음악 조회 실패. 인증 상태를 확인하세요.')
         if st.session_state.get('selected_clip') not in ids:
@@ -422,7 +487,9 @@ if st.session_state.get('suno_auth_ok'):
         if not valid_clip_id(selected):
             st.info('05번에서 노래 조회 후 선택한 노래를 확정하세요.')
         else:
+            chosen_data = unpack_result(st.session_state.get('preview_results',{}).get(selected,{ }))
             st.success('선택한 노래 연결 완료')
+            st.write('제목:', next(find_values(chosen_data,'title'), '미제공'))
             if st.button('MP3 음원 가져오기', type='primary', key='download_mp3'):
                 st.session_state.pop('download_result',None)
                 st.session_state.pop('download_clip',None)
@@ -493,4 +560,4 @@ if st.button('수노 로그인 링크 준비', type='primary'):
 if st.session_state.get('login_url_scope_v7_generation'):
     st.link_button('수노 공식 로그인 및 연결 승인', st.session_state['login_url_scope_v7_generation'])
     st.caption('10분 이내에 수노 공식 화면에서 승인하세요. 돌아온 화면에서 관리자 암호를 다시 입력할 수 있습니다. 서버가 재시작하면 새 링크가 필요합니다.')
-st.caption('download 권한을 추가합니다. 신규 음악 생성과 다운로드 크레딧 승인 요청은 실행하지 않습니다.')
+st.caption('노래 ID 자동 연결 테스트입니다. 음악 생성은 동의 후에만 실행하며 다운로드 크레딧 차감은 승인하지 않습니다.')
