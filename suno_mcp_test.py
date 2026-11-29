@@ -275,22 +275,38 @@ def lyric_line_cues(rows, lyrics):
     if not lines:
         return [], '원본 가사에 자막으로 사용할 문장이 없습니다.'
     chars, owners = [], []
+    in_tag = False
     for row in rows:
-        token = normalized_lyric(row['word'])
+        kept = []
+        for ch in row['word']:
+            if ch == '[':
+                in_tag = True
+            elif ch == ']':
+                in_tag = False
+            elif not in_tag:
+                kept.append(ch)
+        token = normalized_lyric(''.join(kept))
         chars.extend(token)
         owners.extend([row] * len(token))
     actual = ''.join(chars)
     expected = ''.join(normalized_lyric(line) for line in lines)
-    if actual != expected:
-        return [], '원본 가사와 시간 정보가 완전히 일치하지 않습니다. 세부 분석 정보를 확인하세요.'
+    # Align minor differences without fabricating time boundaries.
+    from difflib import SequenceMatcher
+    mapping = {}
+    for block in SequenceMatcher(None, expected, actual, autojunk=False).get_matching_blocks():
+        for k in range(block.size):
+            mapping[block.a+k] = block.b+k
     cues, pos = [], 0
     for line in lines:
         n = len(normalized_lyric(line))
-        group = owners[pos:pos+n]
+        indexes = [mapping[i] for i in range(pos,pos+n) if i in mapping]
         pos += n
-        if not group:
-            return [], '문장 시간 정보가 누락되었습니다.'
+        if len(indexes) < n or not indexes or indexes[-1]-indexes[0]+1 != n:
+            return [], '일부 가사의 시간 정보가 달라 자막 확정을 보류했습니다. 원본 가사는 아래에서 확인할 수 있습니다.'
+        group = [owners[i] for i in indexes]
         cues.append({'text':line, 'start':group[0]['start'], 'end':max(x['end'] for x in group)})
+    if len(mapping) != len(actual):
+        return [], '시간 정보에 원본과 다른 가사가 포함되어 자막 확정을 보류했습니다.'
     for i, cue in enumerate(cues):
         if i+1 < len(cues):
             cue['end'] = min(cue['end'], cues[i+1]['start'])
@@ -622,6 +638,10 @@ if st.session_state.get('suno_auth_ok'):
             chosen = unpack_result(st.session_state.get('preview_results',{}).get(selected,{}))
             st.success('선택한 노래 연결 완료')
             st.write('제목:', next(find_values(chosen,'title'),'미제공'))
+            original_lyrics = next((v for v in find_values(chosen,'lyrics') if isinstance(v,str) and v.strip()), '')
+            if original_lyrics:
+                st.markdown('**원본 가사 미리보기**')
+                st.text(original_lyrics)
             if st.button('가사 자막 자동 생성', type='primary', key='alignment_query'):
                 last = st.session_state.get('alignment_checked_at',0)
                 if time.monotonic()-last < 3:
@@ -661,7 +681,6 @@ if st.session_state.get('suno_auth_ok'):
                         else:
                             srt = make_srt(cues)
                             st.success(f'가사 자막 생성 완료 · {len(cues)}문장')
-                            st.text_area('가사 미리보기', '\n'.join(c['text'] for c in cues), height=200, disabled=True, key=f'lines_preview_{selected}')
                             confirmed = st.session_state.get('confirmed_srt_clip') == selected and st.session_state.get('confirmed_srt') == srt
                             if st.button('✓ 자막 확정 완료' if confirmed else '자막 확정', key='subtitle_confirmed' if confirmed else 'subtitle_confirm', disabled=confirmed):
                                 st.session_state['confirmed_srt'] = srt
@@ -671,7 +690,7 @@ if st.session_state.get('suno_auth_ok'):
                                 st.success('선택한 노래의 자막 확정 완료')
                                 st.download_button('SRT 자막 파일 저장', srt.encode('utf-8-sig'), file_name='suno_lyrics.srt', mime='application/x-subrip', key='save_alignment_srt')
                             st.caption('실제 음악과 자막의 싱크는 영상 제작 시 확인합니다.')
-                        if st.checkbox('세부 분석 정보 보기', key='alignment_detail_table'):
+                        if st.checkbox('관리자용 시간 분석표 보기', value=False, key='alignment_detail_table_v2'):
                             estimated = sum(x['estimated'] for x in rows)
                             st.caption(f'유효 시간 항목: {len(rows)}개 / 추정: {estimated}개 / 제외: {len(words)-len(rows)}개')
                             st.dataframe([{'가사':r['word'],'시작(초)':round(r['start'],3),'종료(초)':round(r['end'],3),'시간':'추정' if r['estimated'] else '제공'} for r in rows], hide_index=True, use_container_width=True, height=240)
