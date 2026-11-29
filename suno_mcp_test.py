@@ -13,7 +13,7 @@ import streamlit as st
 BASE = 'https://studio-api-prod.suno.com/api/v2/external/oauth'
 CALLBACK = 'https://jjangbiwon-suno-test.streamlit.app/'
 RESOURCE = 'https://api.suno.com/mcp'
-SCOPE = 'api:v0 library:read'
+SCOPE = 'api:v0 library:read profile:read'
 KNOWN_SCOPES = {'api:v0','credits:spend','download','library:read','library:search','library:write','offline_access','profile:read','read_profile','read_music','generate_music','create:generate','create:read','create:search','create:playback','profile:write','create:upload','catalog:read','catalog:sync','catalog:link','studio:write','telemetry:write','session:create'}
 KNOWN_ERRORS = {'invalid_token','insufficient_scope','invalid_request','unauthorized','access_denied','invalid_client','invalid_grant','invalid_scope','authentication_required','forbidden','unauthorized_client'}
 
@@ -109,14 +109,14 @@ def list_mcp_tools(token, usage=False):
 
 st.set_page_config(page_title='Suno MCP 연결 테스트', page_icon='🎵')
 st.markdown("""<style>
-[data-testid="stMainBlockContainer"], .block-container {max-width:380px; padding:1rem 0.8rem 2rem; margin:auto;}
+[data-testid="stMainBlockContainer"], .block-container {max-width:380px; padding:4.5rem 0.8rem 2rem; margin:auto;}
 [data-testid="stExpander"] {background:#f2e8ff; border:1px solid #ceb3e7; border-radius:9px;}
 [data-testid="stExpander"] summary {padding:8px 10px; color:#380070; font-weight:700;}
 [data-testid="stExpander"] summary p {color:#380070; font-weight:700; font-size:0.9rem;}
 .stButton button, .stLinkButton a {width:100%;}
 </style>""", unsafe_allow_html=True)
 st.markdown('### 🎵 Suno MCP 연결 테스트')
-st.caption('6단계 · 계정 사용량 조회 (읽기 전용)')
+st.caption('6단계 재검증 · 계정 사용량 조회 (읽기 전용)')
 password = st.secrets.get('SUNO_TEST_PASSWORD', '')
 if not isinstance(password, str) or len(password) < 12:
     st.error('기존 SUNO_TEST_PASSWORD 설정을 확인하세요.')
@@ -166,6 +166,8 @@ if 'code' in st.query_params or 'error' in st.query_params:
 if st.session_state.get('suno_auth_ok') and st.session_state.get('suno_requested_scope') != SCOPE:
     st.session_state.pop('suno_access_token', None)
     st.session_state.pop('suno_auth_ok', None)
+    st.session_state.pop('usage_result', None)
+    st.session_state.pop('tool_list_result', None)
 if st.session_state.get('suno_auth_ok'):
     with st.expander('01. 수노 연결 상태 · 완료'):
         st.success('수노 OAuth 인증 완료')
@@ -173,7 +175,7 @@ if st.session_state.get('suno_auth_ok'):
         st.write('승인 권한:', st.session_state.get('suno_granted_scope', '미제공'))
         st.write('발급 시 유효기간(초):', st.session_state.get('suno_token_lifetime'))
         if st.button('인증 정보 지우기 / 다시 로그인'):
-            for key in ('suno_access_token','suno_auth_ok','usage_result','tool_list_result','login_url_scope_v6'):
+            for key in ('suno_access_token','suno_auth_ok','usage_result','tool_list_result','login_url_scope_v6_profile'):
                 st.session_state.pop(key, None)
             st.rerun()
     with st.expander('02. MCP 기능 목록 조회'):
@@ -253,13 +255,13 @@ if st.button('수노 로그인 링크 준비', type='primary'):
     state = secrets.token_urlsafe(32)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
     with lock:
-        old = st.session_state.get('pending_state_scope_v6')
+        old = st.session_state.get('pending_state_scope_v6_profile')
         if old:
             pending.pop(old,None)
         pending[state] = {'client_id':client_id,'verifier':verifier,'scope':SCOPE,'expires':time.monotonic()+600}
-    st.session_state['pending_state_scope_v6'] = state
-    st.session_state['login_url_scope_v6'] = BASE+'/authorize/?'+urlencode({'response_type':'code','client_id':client_id,'redirect_uri':CALLBACK,'scope':SCOPE,'state':state,'code_challenge':challenge,'code_challenge_method':'S256','resource':RESOURCE})
-if st.session_state.get('login_url_scope_v6'):
-    st.link_button('수노 공식 로그인 및 연결 승인', st.session_state['login_url_scope_v6'])
+    st.session_state['pending_state_scope_v6_profile'] = state
+    st.session_state['login_url_scope_v6_profile'] = BASE+'/authorize/?'+urlencode({'response_type':'code','client_id':client_id,'redirect_uri':CALLBACK,'scope':SCOPE,'state':state,'code_challenge':challenge,'code_challenge_method':'S256','resource':RESOURCE})
+if st.session_state.get('login_url_scope_v6_profile'):
+    st.link_button('수노 공식 로그인 및 연결 승인', st.session_state['login_url_scope_v6_profile'])
     st.caption('10분 이내에 수노 공식 화면에서 승인하세요. 돌아온 화면에서 관리자 암호를 다시 입력할 수 있습니다. 서버가 재시작하면 새 링크가 필요합니다.')
-st.caption('api:v0 및 library:read 권한을 요청합니다. 승인 화면에 음악 생성 또는 크레딧 사용 권한이 나타나면 취소하세요. 토큰은 화면이나 공개 저장소에 표시하지 않습니다.')
+st.caption('api:v0, library:read 및 profile:read 권한을 요청합니다. 승인 화면에 음악 생성 또는 크레딧 사용 권한이 나타나면 취소하세요. 토큰은 화면이나 공개 저장소에 표시하지 않습니다.')
