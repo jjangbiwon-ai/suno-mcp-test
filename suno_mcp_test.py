@@ -44,7 +44,7 @@ def auth_diagnostic(response):
 def pending_store():
     return {}, threading.Lock()
 
-def list_mcp_tools(token):
+def list_mcp_tools(token, usage=False):
     headers = {'Authorization': 'Bearer '+token, 'Accept': 'application/json, text/event-stream', 'Content-Type': 'application/json'}
     def rpc(method, params=None, request_id=None):
         payload = {'jsonrpc':'2.0','method':method}
@@ -91,6 +91,8 @@ def list_mcp_tools(token):
     headers['MCP-Protocol-Version'] = version
     st.write('MCP 프로토콜:', version)
     rpc('notifications/initialized')
+    if usage:
+        return rpc('tools/call', {'name':'account-usage','arguments':{}}, 2)
     tools = []
     cursor = None
     seen = set()
@@ -106,13 +108,21 @@ def list_mcp_tools(token):
     raise ValueError('Pagination limit')
 
 st.set_page_config(page_title='Suno MCP 연결 테스트', page_icon='🎵')
-st.title('🎵 Suno MCP 연결 테스트')
-st.info('5단계 재검증: api:v0 + library:read 권한으로 MCP 기능 목록을 조회합니다. 음악 생성이나 결제 요청은 하지 않습니다.')
+st.markdown("""<style>
+[data-testid="stMainBlockContainer"], .block-container {max-width:380px; padding:1rem 0.8rem 2rem; margin:auto;}
+[data-testid="stExpander"] {background:#f2e8ff; border:1px solid #ceb3e7; border-radius:9px;}
+[data-testid="stExpander"] summary {padding:8px 10px; color:#380070; font-weight:700;}
+[data-testid="stExpander"] summary p {color:#380070; font-weight:700; font-size:0.9rem;}
+.stButton button, .stLinkButton a {width:100%;}
+</style>""", unsafe_allow_html=True)
+st.markdown('### 🎵 Suno MCP 연결 테스트')
+st.caption('6단계 · 계정 사용량 조회 (읽기 전용)')
 password = st.secrets.get('SUNO_TEST_PASSWORD', '')
 if not isinstance(password, str) or len(password) < 12:
     st.error('기존 SUNO_TEST_PASSWORD 설정을 확인하세요.')
     st.stop()
-entered = st.text_input('관리자 테스트 암호', type='password')
+with st.expander('관리자 인증', expanded=not st.session_state.get('suno_auth_ok',False)):
+    entered = st.text_input('관리자 테스트 암호', type='password')
 if not hmac.compare_digest(entered.encode(), password.encode()):
     st.stop()
 
@@ -157,27 +167,67 @@ if st.session_state.get('suno_auth_ok') and st.session_state.get('suno_requested
     st.session_state.pop('suno_access_token', None)
     st.session_state.pop('suno_auth_ok', None)
 if st.session_state.get('suno_auth_ok'):
-    st.success('수노 OAuth 로그인 및 액세스 토큰 발급 성공! 음악 생성 권한은 아직 확인하지 않았습니다.')
-    st.write('요청 권한:', SCOPE)
-    st.write('토큰 응답의 권한:', st.session_state.get('suno_granted_scope', '미제공'))
-    st.write('토큰 유형:', st.session_state.get('suno_token_type', '미제공'))
-    lifetime = st.session_state.get('suno_token_lifetime')
-    st.write('발급 시 토큰 유효기간(초):', lifetime if lifetime is not None else '미제공')
-    if st.button('수노 MCP 기능 목록 조회 및 오류 진단', type='primary'):
-        try:
-            tools = list_mcp_tools(st.session_state['suno_access_token'])
-            st.success(f'MCP 기능 목록 조회 성공: {len(tools)}개')
-            for tool in tools:
-                with st.expander(str(tool.get('name','이름 없음'))):
-                    st.text(str(tool.get('description','')))
-                    st.json(tool.get('inputSchema', {}))
-            st.info('목록 조회만 완료했습니다. 실제 기능 실행이나 음악 생성 권한은 검증하지 않았습니다.')
-        except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError):
-            st.error('MCP 조회 실패. 위 HTTP 응답을 확인하세요. 토큰과 응답 본문은 표시하지 않습니다.')
-    if st.button('테스트 인증 정보 지우기'):
-        st.session_state.pop('suno_access_token', None)
-        st.session_state.pop('suno_auth_ok', None)
-        st.rerun()
+    with st.expander('01. 수노 연결 상태 · 완료'):
+        st.success('수노 OAuth 인증 완료')
+        st.write('요청 권한:', SCOPE)
+        st.write('승인 권한:', st.session_state.get('suno_granted_scope', '미제공'))
+        st.write('발급 시 유효기간(초):', st.session_state.get('suno_token_lifetime'))
+        if st.button('인증 정보 지우기 / 다시 로그인'):
+            for key in ('suno_access_token','suno_auth_ok','usage_result','tool_list_result','login_url_scope_v6'):
+                st.session_state.pop(key, None)
+            st.rerun()
+    with st.expander('02. MCP 기능 목록 조회'):
+        if st.button('기능 목록 조회', key='list_tools'):
+            try:
+                st.session_state['tool_list_result'] = list_mcp_tools(st.session_state['suno_access_token'])
+            except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError):
+                st.error('목록 조회 실패. 인증 오류라면 다시 로그인하세요.')
+        tools = st.session_state.get('tool_list_result')
+        if tools is not None:
+            st.success(f'기능 {len(tools)}개 조회 성공')
+            # Nested expanders are avoided for compatibility with Streamlit versions.
+            names = [str(t.get('name','')) for t in tools]
+            if names:
+                name = st.selectbox('세부 기능 선택', names)
+                tool = next(t for t in tools if t.get('name') == name)
+                st.write(str(tool.get('description','')))
+                st.json(tool.get('inputSchema',{}))
+    with st.expander('03. 계정 요금제 및 크레딧 조회', expanded=True):
+        st.caption('읽기 전용 테스트입니다. 노래 생성이나 다운로드는 실행하지 않습니다.')
+        if st.button('수노 계정 사용량 조회', type='primary'):
+            st.session_state.pop('usage_result',None)
+            try:
+                result = list_mcp_tools(st.session_state['suno_access_token'], usage=True)
+                # Keep the response inside the password-protected session.
+                st.session_state['usage_result'] = result
+            except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError):
+                st.error('사용량 조회 실패. 위 응답을 확인하세요. 인증 오류라면 다시 로그인하세요.')
+        result = st.session_state.get('usage_result')
+        if result is not None:
+            if result.get('isError'):
+                st.error('수노 기능 실행 오류')
+            else:
+                st.success('계정 사용량 응답 수신 성공')
+            # Render only usage-related data, not credentials or account identifiers.
+            def safe_usage(value):
+                if isinstance(value, dict):
+                    return {k:safe_usage(v) for k,v in value.items() if not any(x in k.lower() for x in ('token','secret','password','email','authorization','cookie','user_id','account_id','client_id','url'))}
+                if isinstance(value,list):
+                    return [safe_usage(v) for v in value]
+                return value
+            data = result.get('structuredContent')
+            if data is None:
+                data = []
+                for part in result.get('content',[]):
+                    if part.get('type') == 'text':
+                        try:
+                            data.append(json.loads(part.get('text','')))
+                        except (ValueError,TypeError):
+                            data.append({'notice':'비정형 텍스트 응답은 보안상 생략했습니다.'})
+            st.json(safe_usage(data))
+    for label, desc in [('04. AI 음악 자동 생성','음악 생성 권한 및 크레딧 확인 후 검증 예정'),('05. MP3 음원 가져오기','음악 생성 검증 후 연결 예정'),('06. 가사 자막 자동 싱크','음원 ID 확보 후 검증 예정')]:
+        with st.expander(label):
+            st.caption(desc)
     st.stop()
 
 client_id = st.session_state.get('registered_client_id') or st.secrets.get('SUNO_CLIENT_ID','')
