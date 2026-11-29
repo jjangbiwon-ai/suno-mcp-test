@@ -13,7 +13,7 @@ import streamlit as st
 BASE = 'https://studio-api-prod.suno.com/api/v2/external/oauth'
 CALLBACK = 'https://jjangbiwon-suno-test.streamlit.app/'
 RESOURCE = 'https://api.suno.com/mcp'
-SCOPE = 'api:v0 library:read profile:read'
+SCOPE = 'api:v0 library:read profile:read library:write credits:spend'
 KNOWN_SCOPES = {'api:v0','credits:spend','download','library:read','library:search','library:write','offline_access','profile:read','read_profile','read_music','generate_music','create:generate','create:read','create:search','create:playback','profile:write','create:upload','catalog:read','catalog:sync','catalog:link','studio:write','telemetry:write','session:create'}
 KNOWN_ERRORS = {'invalid_token','insufficient_scope','invalid_request','unauthorized','access_denied','invalid_client','invalid_grant','invalid_scope','authentication_required','forbidden','unauthorized_client'}
 
@@ -44,7 +44,7 @@ def auth_diagnostic(response):
 def pending_store():
     return {}, threading.Lock()
 
-def list_mcp_tools(token, usage=False):
+def list_mcp_tools(token, usage=False, tool_name=None, arguments=None):
     headers = {'Authorization': 'Bearer '+token, 'Accept': 'application/json, text/event-stream', 'Content-Type': 'application/json'}
     def rpc(method, params=None, request_id=None):
         payload = {'jsonrpc':'2.0','method':method}
@@ -52,7 +52,7 @@ def list_mcp_tools(token, usage=False):
             payload['params'] = params
         if request_id is not None:
             payload['id'] = request_id
-        with requests.post(RESOURCE, json=payload, headers=headers, timeout=(8,20), allow_redirects=False, stream=True) as r:
+        with requests.post(RESOURCE, json=payload, headers=headers, timeout=(8,65), allow_redirects=False, stream=True) as r:
             st.write(f'{method}: HTTP {r.status_code}')
             if r.status_code not in (200, 202, 204):
                 if r.status_code in (401, 403):
@@ -91,6 +91,8 @@ def list_mcp_tools(token, usage=False):
     headers['MCP-Protocol-Version'] = version
     st.write('MCP 프로토콜:', version)
     rpc('notifications/initialized')
+    if tool_name is not None:
+        return rpc('tools/call', {'name':tool_name,'arguments':arguments or {}}, 2)
     if usage:
         return rpc('tools/call', {'name':'account-usage','arguments':{}}, 2)
     tools = []
@@ -107,6 +109,13 @@ def list_mcp_tools(token, usage=False):
         seen.add(cursor)
     raise ValueError('Pagination limit')
 
+def safe_usage(value):
+    if isinstance(value, dict):
+        return {k:safe_usage(v) for k,v in value.items() if not any(x in k.lower() for x in ('token','secret','password','email','authorization','cookie','user_id','account_id','client_id','url'))}
+    if isinstance(value,list):
+        return [safe_usage(v) for v in value]
+    return value
+
 st.set_page_config(page_title='Suno MCP 연결 테스트', page_icon='🎵')
 st.markdown("""<style>
 [data-testid="stMainBlockContainer"], .block-container {max-width:380px; padding:4.5rem 0.8rem 2rem; margin:auto;}
@@ -116,7 +125,7 @@ st.markdown("""<style>
 .stButton button, .stLinkButton a {width:100%;}
 </style>""", unsafe_allow_html=True)
 st.markdown('### 🎵 Suno MCP 연결 테스트')
-st.caption('6단계 재검증 · 계정 사용량 조회 (읽기 전용)')
+st.caption('7단계 · 음악 자동 생성 검증')
 password = st.secrets.get('SUNO_TEST_PASSWORD', '')
 if not isinstance(password, str) or len(password) < 12:
     st.error('기존 SUNO_TEST_PASSWORD 설정을 확인하세요.')
@@ -175,7 +184,7 @@ if st.session_state.get('suno_auth_ok'):
         st.write('승인 권한:', st.session_state.get('suno_granted_scope', '미제공'))
         st.write('발급 시 유효기간(초):', st.session_state.get('suno_token_lifetime'))
         if st.button('인증 정보 지우기 / 다시 로그인'):
-            for key in ('suno_access_token','suno_auth_ok','usage_result','tool_list_result','login_url_scope_v6_profile'):
+            for key in ('suno_access_token','suno_auth_ok','usage_result','tool_list_result','login_url_scope_v7_generation'):
                 st.session_state.pop(key, None)
             st.rerun()
     with st.expander('02. MCP 기능 목록 조회'):
@@ -194,7 +203,7 @@ if st.session_state.get('suno_auth_ok'):
                 tool = next(t for t in tools if t.get('name') == name)
                 st.write(str(tool.get('description','')))
                 st.json(tool.get('inputSchema',{}))
-    with st.expander('03. 계정 요금제 및 크레딧 조회', expanded=True):
+    with st.expander('03. 계정 요금제 및 크레딧 조회'):
         st.caption('읽기 전용 테스트입니다. 노래 생성이나 다운로드는 실행하지 않습니다.')
         if st.button('수노 계정 사용량 조회', type='primary'):
             st.session_state.pop('usage_result',None)
@@ -211,12 +220,6 @@ if st.session_state.get('suno_auth_ok'):
             else:
                 st.success('계정 사용량 응답 수신 성공')
             # Render only usage-related data, not credentials or account identifiers.
-            def safe_usage(value):
-                if isinstance(value, dict):
-                    return {k:safe_usage(v) for k,v in value.items() if not any(x in k.lower() for x in ('token','secret','password','email','authorization','cookie','user_id','account_id','client_id','url'))}
-                if isinstance(value,list):
-                    return [safe_usage(v) for v in value]
-                return value
             data = result.get('structuredContent')
             if data is None:
                 data = []
@@ -227,7 +230,52 @@ if st.session_state.get('suno_auth_ok'):
                         except (ValueError,TypeError):
                             data.append({'notice':'비정형 텍스트 응답은 보안상 생략했습니다.'})
             st.json(safe_usage(data))
-    for label, desc in [('04. AI 음악 자동 생성','음악 생성 권한 및 크레딧 확인 후 검증 예정'),('05. MP3 음원 가져오기','음악 생성 검증 후 연결 예정'),('06. 가사 자막 자동 싱크','음원 ID 확보 후 검증 예정')]:
+    with st.expander('04. AI 음악 자동 생성'):
+        st.caption('수노 V6-mini · 자동 작사·작곡 · 요청 1회당 2곡')
+        title = st.text_input('노래 제목', '인생길에서 만난 당신', max_chars=100)
+        genre = st.selectbox('장르', ['한국형 감성 트로트 발라드','트로트','발라드','포크','댄스','팝'])
+        vocal = st.selectbox('보컬 분위기', ['남성 중저음','여성 감성 보컬','자동 선택'])
+        duration = st.selectbox('목표 재생시간', [210,90,330], format_func=lambda x: {210:'3~4분',90:'1~2분',330:'5~6분'}[x])
+        description = st.text_area('노래 주제', '오랜 세월 함께한 사람에게 전하는 감사와 사랑, 따뜻하고 애절한 한국어 가사', max_chars=1500)
+        st.warning('생성 요청 1회로 2곡이 만들어지며 수노 계정 크레딧이 차감됩니다. 정확한 차감량은 아직 확인되지 않았습니다.')
+        grant = st.session_state.get('suno_granted_scope','')
+        can_spend = bool(re.search(r'(?<![\w:])credits:spend(?![\w:])', grant))
+        if not can_spend:
+            st.error('크레딧 사용 승인 권한을 확인할 수 없습니다. 다시 로그인하세요.')
+        agreed = st.checkbox('크레딧 사용에 동의하고 1회 생성합니다.')
+        previous = st.session_state.get('generation_attempt')
+        if st.button('수노 노래 2곡 생성', type='primary', disabled=not agreed or not can_spend or bool(previous) or not title.strip() or not description.strip()):
+            # Record intent before network I/O. Do not retry automatically.
+            key = secrets.token_hex(24)
+            params = {'title':title.strip(),'description':f'한국어 노래. 제목: {title.strip()}. 장르: {genre}. 보컬: {vocal}. 주제: {description.strip()}', 'duration':duration, 'duration_strict':False, 'model':'v6-mini', 'idempotency_key':key}
+            st.session_state['generation_attempt'] = {'arguments':params, 'state':'submitted'}
+            try:
+                with st.spinner('수노에 음악 생성 요청 중…'):
+                    result = list_mcp_tools(st.session_state['suno_access_token'], tool_name='audio-create', arguments=params)
+                st.session_state['generation_result'] = result
+                st.session_state['generation_attempt']['state'] = 'response'
+            except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError):
+                st.session_state['generation_attempt']['state'] = 'unknown'
+                st.error('응답 확인 실패. 이미 생성됐을 수 있으므로 다시 요청하지 마세요. 수노 라이브러리에서 확인하세요.')
+        if st.session_state.get('generation_attempt'):
+            st.caption('중복 차감 방지: 이 세션에서는 추가 생성 요청을 잠갔습니다.')
+        result = st.session_state.get('generation_result')
+        if result is not None:
+            if result.get('isError'):
+                st.error('수노 음악 생성 기능 오류')
+            else:
+                st.success('음악 생성 요청 응답 수신 (완성 여부는 별도 확인)')
+            data = result.get('structuredContent')
+            if data is None:
+                data = []
+                for part in result.get('content', []):
+                    if part.get('type') == 'text':
+                        try:
+                            data.append(json.loads(part.get('text','')))
+                        except (ValueError, TypeError):
+                            data.append({'notice':'비정형 응답 생략'})
+            st.json(safe_usage(data))
+    for label, desc in [('05. MP3 음원 가져오기','음악 생성 검증 후 연결 예정'),('06. 가사 자막 자동 싱크','음원 ID 확보 후 검증 예정')]:
         with st.expander(label):
             st.caption(desc)
     st.stop()
@@ -255,13 +303,13 @@ if st.button('수노 로그인 링크 준비', type='primary'):
     state = secrets.token_urlsafe(32)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
     with lock:
-        old = st.session_state.get('pending_state_scope_v6_profile')
+        old = st.session_state.get('pending_state_scope_v7_generation')
         if old:
             pending.pop(old,None)
         pending[state] = {'client_id':client_id,'verifier':verifier,'scope':SCOPE,'expires':time.monotonic()+600}
-    st.session_state['pending_state_scope_v6_profile'] = state
-    st.session_state['login_url_scope_v6_profile'] = BASE+'/authorize/?'+urlencode({'response_type':'code','client_id':client_id,'redirect_uri':CALLBACK,'scope':SCOPE,'state':state,'code_challenge':challenge,'code_challenge_method':'S256','resource':RESOURCE})
-if st.session_state.get('login_url_scope_v6_profile'):
-    st.link_button('수노 공식 로그인 및 연결 승인', st.session_state['login_url_scope_v6_profile'])
+    st.session_state['pending_state_scope_v7_generation'] = state
+    st.session_state['login_url_scope_v7_generation'] = BASE+'/authorize/?'+urlencode({'response_type':'code','client_id':client_id,'redirect_uri':CALLBACK,'scope':SCOPE,'state':state,'code_challenge':challenge,'code_challenge_method':'S256','resource':RESOURCE})
+if st.session_state.get('login_url_scope_v7_generation'):
+    st.link_button('수노 공식 로그인 및 연결 승인', st.session_state['login_url_scope_v7_generation'])
     st.caption('10분 이내에 수노 공식 화면에서 승인하세요. 돌아온 화면에서 관리자 암호를 다시 입력할 수 있습니다. 서버가 재시작하면 새 링크가 필요합니다.')
-st.caption('api:v0, library:read 및 profile:read 권한을 요청합니다. 승인 화면에 음악 생성 또는 크레딧 사용 권한이 나타나면 취소하세요. 토큰은 화면이나 공개 저장소에 표시하지 않습니다.')
+st.caption('이번 단계는 음악 생성 권한(library:write, credits:spend)을 추가 요청합니다. 연결 승인만으로 음악을 생성하지 않으며, 별도의 크레딧 사용 동의와 생성 버튼이 필요합니다. 다운로드 권한은 아직 요청하지 않습니다.')
