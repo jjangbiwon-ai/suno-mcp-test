@@ -229,11 +229,15 @@ st.markdown("""<style>
 [data-testid="stExpander"] summary p {color:#380070 !important;}
 [data-testid="stTextInput"] input, [data-testid="stTextArea"] textarea {background:white !important;color:#222222 !important; -webkit-text-fill-color:#222222 !important;}
 .stButton button, .stLinkButton a {width:100%;}
-.stButton button[kind="primary"] {background:#C52635;color:white;border-color:#C52635;}
+.stButton button[kind="primary"], .stButton button[data-testid="stBaseButton-primary"] {background:#C52635 !important;color:white !important;border-color:#C52635 !important;}
+.stButton button[kind="primary"] p, .stButton button[data-testid="stBaseButton-primary"] p {color:white !important;font-weight:700 !important;}
+.stButton button[kind="primary"]:disabled, .stButton button[data-testid="stBaseButton-primary"]:disabled {opacity:0.5;}
+.st-key-song_confirmed_1 button, .st-key-song_confirmed_2 button {background:#16843D !important;border-color:#16843D !important;}
+.st-key-song_confirmed_1 button p, .st-key-song_confirmed_2 button p {color:white !important;font-weight:700 !important;}
 
 </style>""", unsafe_allow_html=True)
 st.markdown('<h3 style="color:#C00000;text-align:center;font-weight:800;font-size:20px;margin:0">🎵 AI 자동 뮤직비디오 제작기</h3><p style="color:#003399;text-align:center;font-weight:700;font-size:14px">원클릭으로 완성하는 나만의 뮤직비디오</p>', unsafe_allow_html=True)
-st.caption('9단계 · MP3 음원 가져오기 테스트')
+st.caption('9단계 · 한 곡 선택 및 MP3 음원 가져오기')
 password = st.secrets.get('SUNO_TEST_PASSWORD', '')
 if not isinstance(password, str) or len(password) < 12:
     st.error('기존 SUNO_TEST_PASSWORD 설정을 확인하세요.')
@@ -354,18 +358,26 @@ if st.session_state.get('suno_auth_ok'):
         if st.button('두 곡 상태 및 가사 조회', type='primary', disabled=not valid):
             st.session_state['preview_results'] = {}
             st.session_state.pop('selected_clip', None)
+            for key in ('download_result','download_clip','alignment_result','alignment_clip'):
+                st.session_state.pop(key,None)
             for clip_id in ids:
                 try:
                     result = list_mcp_tools(st.session_state['suno_access_token'], tool_name='audio-retrieve', arguments={'id':clip_id})
                     st.session_state['preview_results'][clip_id] = result
                 except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError):
                     st.error('음악 조회 실패. 인증 상태를 확인하세요.')
-        ready = []
+        if st.session_state.get('selected_clip') not in ids:
+            for key in ('selected_clip','download_result','download_clip','alignment_result','alignment_clip'):
+                st.session_state.pop(key,None)
+        def confirm_song(clip_id):
+            if st.session_state.get('selected_clip') != clip_id:
+                for key in ('download_result','download_clip','alignment_result','alignment_clip'):
+                    st.session_state.pop(key,None)
+                st.session_state['selected_clip'] = clip_id
         for index, clip_id in enumerate(ids, 1):
             result = st.session_state.get('preview_results', {}).get(clip_id)
             if not result:
                 continue
-            st.markdown(f'**🎵 노래 {index}**')
             data = unpack_result(result)
             if result.get('isError'):
                 st.error('수노 조회 오류')
@@ -374,6 +386,12 @@ if st.session_state.get('suno_auth_ok'):
             def get(key):
                 return next(find_values(data,key),None)
             status = get('status')
+            left, right = st.columns([1,1.2], vertical_alignment='center')
+            with left:
+                st.markdown(f'**🎵 노래 {index}**')
+            with right:
+                chosen = st.session_state.get('selected_clip') == clip_id
+                st.button('✓ 확정 완료' if chosen else '선택 확정', key=f'song_confirmed_{index}' if chosen else f'song_pick_{index}', type='primary', disabled=status != 'complete', on_click=confirm_song, args=(clip_id,))
             st.write('제목:', get('title') or '미제공')
             st.write('상태:', status or '미제공')
             duration = get('duration')
@@ -390,21 +408,14 @@ if st.session_state.get('suno_auth_ok'):
                 st.caption('직접 재생 주소 미제공: 수노 재생 링크를 이용하세요.')
             lyrics = get('lyrics')
             if isinstance(lyrics,str) and lyrics.strip():
-                st.text_area(f'노래 {index} 가사', lyrics, height=170, disabled=True, key=f'lyrics_{clip_id}')
+                if st.checkbox(f'노래 {index} 가사 보기', key=f'show_lyrics_{clip_id}'):
+                    st.text(lyrics)
             else:
                 st.caption('가사 미제공')
-            if status == 'complete':
-                ready.append(clip_id)
-            st.caption('조회 응답 (주소 및 인증 관련 정보 제외)')
-            st.json(safe_usage(data), expanded=False)
-        if ready:
-            chosen = st.radio('최종 사용할 노래', ready, format_func=lambda x: f'노래 {ids.index(x)+1}', key='step8_pick')
-            if st.button('선택한 노래 확정'):
-                st.session_state['selected_clip'] = chosen
-                st.session_state.pop('download_result',None)
-                st.session_state.pop('download_clip',None)
-            if st.session_state.get('selected_clip') in ready:
-                st.success(f'노래 {ids.index(st.session_state["selected_clip"])+1} 선택 완료')
+            st.divider()
+        selected = st.session_state.get('selected_clip')
+        if selected in ids and valid_clip_id(selected):
+            st.success(f'노래 {ids.index(selected)+1} 선택 확정 완료')
     with st.expander('06. MP3 음원 가져오기'):
         st.caption('선택한 노래의 공식 MP3 다운로드 가능 여부를 확인합니다. 추가 크레딧 차감은 승인하지 않습니다.')
         selected = st.session_state.get('selected_clip')
