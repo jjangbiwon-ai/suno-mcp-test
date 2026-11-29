@@ -1,4 +1,5 @@
 import json
+import math
 import re
 import base64
 import hashlib
@@ -67,7 +68,7 @@ def remember_token(data, client_id, previous_refresh=None):
     st.session_state['suno_auth_ok'] = True
 
 def clear_auth():
-    for key in ('suno_access_token','suno_refresh_token','suno_token_client','suno_expires_at','suno_auth_ok','suno_granted_scope','suno_requested_scope','suno_token_lifetime','usage_result','tool_list_result','preview_results','selected_clip','login_url_scope_v7_generation','refresh_status','download_result','download_clip','generation_result','generation_attempt','batch_ids','library_result','alignment_result','alignment_clip'):
+    for key in ('suno_access_token','suno_refresh_token','suno_token_client','suno_expires_at','suno_auth_ok','suno_granted_scope','suno_requested_scope','suno_token_lifetime','usage_result','tool_list_result','preview_results','selected_clip','login_url_scope_v7_generation','refresh_status','download_result','download_clip','generation_result','generation_attempt','batch_ids','library_result','alignment_result','alignment_clip','alignment_checked_at'):
         st.session_state.pop(key, None)
 
 def refresh_access():
@@ -98,7 +99,7 @@ def current_token():
 
 def list_mcp_tools(token=None, usage=False, tool_name=None, arguments=None):
     # Creation is explicit and never automatically retried. Downloads never confirm credit spending.
-    if tool_name not in (None, 'audio-retrieve', 'audio-download', 'library-list', 'audio-create') or (tool_name == 'audio-download' and (arguments or {}).get('confirm') is not False):
+    if tool_name not in (None, 'audio-retrieve', 'audio-download', 'library-list', 'audio-create', 'audio-lyrics-alignment') or (tool_name == 'audio-download' and (arguments or {}).get('confirm') is not False):
         raise ValueError('Read-only build')
     try:
         return _list_mcp_tools(current_token(), usage, tool_name, arguments)
@@ -219,6 +220,66 @@ def safe_media_url(value):
     except ValueError:
         return False
 
+
+def alignment_payload(data):
+    # MCP may return JSON in content or structuredContent, sometimes wrapped.
+    if isinstance(data, dict):
+        if 'words' in data and isinstance(data['words'], list):
+            return data
+        if data.get('status') in ('processing', 'unavailable', 'complete'):
+            return data
+        for value in data.values():
+            found = alignment_payload(value)
+            if found is not None:
+                return found
+    elif isinstance(data, list):
+        for value in data:
+            found = alignment_payload(value)
+            if found is not None:
+                return found
+    return None
+
+def alignment_rows(words):
+    # Only explicit second-based time fields; no invented or guessed timings.
+    rows = []
+    for item in words:
+        if not isinstance(item, dict):
+            continue
+        text = next((item[k] for k in ('word','text','token') if isinstance(item.get(k),str)), '')
+        start = next((item[k] for k in ('start','start_s','start_time','start_seconds','start_time_s','startS','startTime') if type(item.get(k)) in (int,float)), None)
+        end = next((item[k] for k in ('end','end_s','end_time','end_seconds','end_time_s','endS','endTime') if type(item.get(k)) in (int,float)), None)
+        if not text.strip() or start is None or end is None or not math.isfinite(start) or not math.isfinite(end) or start < 0 or end <= start or end > 86400:
+            continue
+        rows.append({'word':text.strip(), 'start':float(start), 'end':float(end), 'estimated':item.get('success') is False})
+    return sorted(rows,key=lambda x:x['start'])
+
+def srt_timestamp(seconds):
+    ms = round(seconds * 1000)
+    return f'{ms//3600000:02d}:{ms//60000%60:02d}:{ms//1000%60:02d},{ms%1000:03d}'
+
+def make_srt(rows):
+    # Group short phrases; the exact first/last word boundaries are retained.
+    groups = []
+    current = []
+    for row in rows:
+        if current and (len(current)>=6 or row['start']-current[-1]['end']>0.8 or row['end']-current[0]['start']>5 or sum(len(x['word'])+1 for x in current)+len(row['word'])>28):
+            groups.append(current)
+            current=[]
+        current.append(row)
+    if current:
+        groups.append(current)
+    cues=[]
+    for i, group in enumerate(groups):
+        start=group[0]['start']
+        end=max(x['end'] for x in group)
+        if i+1<len(groups):
+            end=min(end,groups[i+1][0]['start'])
+        if end<=start:
+            continue
+        text=' '.join(x['word'].replace('\n',' ').replace('\r',' ') for x in group)
+        cues.append(f'{len(cues)+1}\n{srt_timestamp(start)} --> {srt_timestamp(end)}\n{text}')
+    return '\n\n'.join(cues)+'\n' if cues else ''
+
 st.set_page_config(page_title='AI 자동 뮤직비디오 제작기', page_icon='🎵')
 st.markdown("""<style>
 [data-testid="stMainBlockContainer"], .block-container {max-width:380px; padding:4.5rem 0.8rem 2rem; margin:auto;}
@@ -231,16 +292,24 @@ st.markdown("""<style>
 [data-testid="stExpander"] summary p {color:#380070 !important;}
 [data-testid="stTextInput"] input, [data-testid="stTextArea"] textarea {background:white !important;color:#222222 !important; -webkit-text-fill-color:#222222 !important;}
 .stButton button, .stLinkButton a {width:100%;}
-.stButton button[kind="primary"], .stButton button[data-testid="stBaseButton-primary"] {background:#C52635 !important;color:white !important;border-color:#C52635 !important;}
-.stButton button[kind="primary"] p, .stButton button[data-testid="stBaseButton-primary"] p {color:white !important;font-weight:700 !important;}
-.stButton button[kind="primary"]:disabled, .stButton button[data-testid="stBaseButton-primary"]:disabled {opacity:0.5;}
-.st-key-song_pick_1 button, .st-key-song_pick_2 button {background:#5900B8 !important;border-color:#5900B8 !important;}
+/* Purple defaults; blue for reads, red only for generation, green for confirmed. */
+.stButton button, .stLinkButton a {background:#5900B8 !important;border:1px solid #5900B8 !important;color:#fff !important;}
+.stButton button p, .stLinkButton a p {color:#fff !important;font-weight:700 !important;}
+.st-key-list_tools button, .st-key-usage_query button, .st-key-recover_library button,
+.st-key-song_query button, .st-key-alignment_query button {background:#003399 !important;border-color:#003399 !important;}
+.st-key-generate_music button {background:#C52635 !important;border-color:#C52635 !important;}
 .st-key-song_confirmed_1 button, .st-key-song_confirmed_2 button {background:#16843D !important;border-color:#16843D !important;}
-.st-key-song_confirmed_1 button p, .st-key-song_confirmed_2 button p {color:white !important;font-weight:700 !important;}
-
+.stButton button:disabled {opacity:0.5;}
+.stDownloadButton button {background:#5900B8 !important;border-color:#5900B8 !important;color:white !important;}
+.stDownloadButton button p {color:white !important;font-weight:700 !important;}
+[data-testid="stMultiSelect"] [data-baseweb="tag"] {background:#003399 !important;color:white !important;}
+[data-testid="stMultiSelect"] [data-baseweb="tag"] span {color:white !important;}
+[data-testid="stExpander"] summary:focus-visible, button:focus-visible, a:focus-visible {outline:2px solid #8739C5 !important;outline-offset:2px;}
+[data-testid="stExpander"] details:focus-within {border-color:#C7A9E2 !important;}
+[data-testid="stMultiSelect"] [data-baseweb="select"]:focus-within > div, [data-testid="stTextInput"] [data-baseweb="input"]:focus-within {border-color:#8739C5 !important;}
 </style>""", unsafe_allow_html=True)
 st.markdown('<h3 style="color:#C00000;text-align:center;font-weight:800;font-size:20px;margin:0">🎵 AI 자동 뮤직비디오 제작기</h3><p style="color:#003399;text-align:center;font-weight:700;font-size:14px">원클릭으로 완성하는 나만의 뮤직비디오</p>', unsafe_allow_html=True)
-st.caption('9단계 · 노래 ID 자동 연결 및 MP3 가져오기')
+st.caption('10단계 · 가사 자막 자동 싱크 테스트')
 password = st.secrets.get('SUNO_TEST_PASSWORD', '')
 if not isinstance(password, str) or len(password) < 12:
     st.error('기존 SUNO_TEST_PASSWORD 설정을 확인하세요.')
@@ -321,7 +390,7 @@ if st.session_state.get('suno_auth_ok'):
                 st.json(tool.get('inputSchema',{}))
     with st.expander('03. 계정 요금제 및 크레딧 조회'):
         st.caption('읽기 전용 테스트입니다. 노래 생성이나 다운로드는 실행하지 않습니다.')
-        if st.button('수노 계정 사용량 조회', type='primary'):
+        if st.button('수노 계정 사용량 조회', type='primary', key='usage_query'):
             st.session_state.pop('usage_result',None)
             try:
                 result = list_mcp_tools(st.session_state['suno_access_token'], usage=True)
@@ -358,7 +427,7 @@ if st.session_state.get('suno_auth_ok'):
         can_spend = bool(re.search(r'(?<![\w:])credits:spend(?![\w:])', grant))
         agreed = st.checkbox('크레딧 사용에 동의하고 1회 생성합니다.')
         previous = st.session_state.get('generation_attempt')
-        if st.button('수노 노래 2곡 생성', type='primary', disabled=not agreed or not can_spend or bool(previous) or not title.strip() or not description.strip()):
+        if st.button('수노 노래 2곡 생성', key='generate_music', type='primary', disabled=not agreed or not can_spend or bool(previous) or not title.strip() or not description.strip()):
             params = {'title':title.strip(),'description':f'한국어 노래. 제목: {title.strip()}. 장르: {genre}. 보컬: {vocal}. 주제: {description.strip()}', 'duration':duration, 'duration_strict':False, 'model':'v6-mini', 'idempotency_key':secrets.token_hex(24)}
             st.session_state['generation_attempt'] = {'state':'submitted'}
             try:
@@ -369,7 +438,7 @@ if st.session_state.get('suno_auth_ok'):
                 new_ids = list(dict.fromkeys(x for x in raw if valid_clip_id(x)))
                 if not result.get('isError') and len(new_ids) == 2:
                     st.session_state['batch_ids'] = new_ids
-                    for key in ('preview_results','selected_clip','download_result','download_clip','alignment_result','alignment_clip'):
+                    for key in ('preview_results','selected_clip','download_result','download_clip','alignment_result','alignment_clip','alignment_checked_at'):
                         st.session_state.pop(key,None)
                     st.session_state['generation_attempt']['state'] = 'response'
                     st.success('두 곡 생성 요청 완료 · ID 자동 연결')
@@ -408,13 +477,13 @@ if st.session_state.get('suno_auth_ok'):
             options = list(available)
             def label_song(x):
                 item = available[x]
-                d = item.get('duration')
+                d = item.get('duration', item.get('duration_s'))
                 length = f'{int(d)//60}분 {int(d)%60}초' if isinstance(d,(float,int)) and d>=0 else '시간 미제공'
                 return f'{options.index(x)+1}. {item["title"]} · {length}'
             picks = st.multiselect('불러올 기존 노래 (최대 2곡)', options, default=options[:2], max_selections=2, format_func=label_song)
             if st.button('선택한 기존 노래 연결', disabled=not picks, key='connect_library'):
                 if picks != st.session_state.get('batch_ids'):
-                    for key in ('preview_results','selected_clip','download_result','download_clip','alignment_result','alignment_clip'):
+                    for key in ('preview_results','selected_clip','download_result','download_clip','alignment_result','alignment_clip','alignment_checked_at'):
                         st.session_state.pop(key,None)
                     st.session_state['batch_ids'] = picks
         elif 'library_result' in st.session_state:
@@ -424,7 +493,7 @@ if st.session_state.get('suno_auth_ok'):
             st.success(f'노래 {len(ids)}곡 자동 연결 완료')
         else:
             st.info('04번에서 생성하거나 기존 노래 불러오기를 이용하세요.')
-        if st.button('노래 상태 및 가사 조회', type='primary', disabled=not ids):
+        if st.button('노래 상태 및 가사 조회', type='primary', key='song_query', disabled=not ids):
             results = st.session_state.setdefault('preview_results',{})
             for clip_id in ids:
                 try:
@@ -432,11 +501,11 @@ if st.session_state.get('suno_auth_ok'):
                 except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError):
                     st.error('음악 조회 실패. 인증 상태를 확인하세요.')
         if st.session_state.get('selected_clip') not in ids:
-            for key in ('selected_clip','download_result','download_clip','alignment_result','alignment_clip'):
+            for key in ('selected_clip','download_result','download_clip','alignment_result','alignment_clip','alignment_checked_at'):
                 st.session_state.pop(key,None)
         def confirm_song(clip_id):
             if st.session_state.get('selected_clip') != clip_id:
-                for key in ('download_result','download_clip','alignment_result','alignment_clip'):
+                for key in ('download_result','download_clip','alignment_result','alignment_clip','alignment_checked_at'):
                     st.session_state.pop(key,None)
                 st.session_state['selected_clip'] = clip_id
         for index, clip_id in enumerate(ids, 1):
@@ -523,7 +592,57 @@ if st.session_state.get('suno_auth_ok'):
                 st.json(safe_usage(data), expanded=False)
 
     with st.expander('07. 가사 자막 자동 싱크'):
-        st.caption('가사 시간 정보 조회는 다음 단계에서 검증합니다.')
+        st.caption('수노의 공식 가사 시간 정보를 조회합니다. 음악 생성이나 다운로드 크레딧을 차감하지 않습니다.')
+        selected = st.session_state.get('selected_clip')
+        if not valid_clip_id(selected):
+            st.info('05번에서 원하는 노래 한 곡을 확정하세요. MP3 다운로드는 필요하지 않습니다.')
+        else:
+            chosen = unpack_result(st.session_state.get('preview_results',{}).get(selected,{}))
+            st.success('선택한 노래 연결 완료')
+            st.write('제목:', next(find_values(chosen,'title'),'미제공'))
+            if st.button('가사 시간 정보 조회', type='primary', key='alignment_query'):
+                last = st.session_state.get('alignment_checked_at',0)
+                if time.monotonic()-last < 3:
+                    st.info('3초 후 다시 조회하세요.')
+                else:
+                    st.session_state['alignment_checked_at'] = time.monotonic()
+                    try:
+                        with st.spinner('가사 시간 정보 확인 중…'):
+                            result = list_mcp_tools(tool_name='audio-lyrics-alignment', arguments={'id':selected})
+                        st.session_state['alignment_result'] = result
+                        st.session_state['alignment_clip'] = selected
+                    except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError):
+                        st.error('가사 시간 조회 실패. 인증 상태와 통신 진단을 확인하세요.')
+            result = st.session_state.get('alignment_result') if st.session_state.get('alignment_clip') == selected else None
+            if result is not None:
+                data = unpack_result(result)
+                payload = alignment_payload(data)
+                status = payload.get('status') if payload else None
+                if result.get('isError'):
+                    st.error('수노 가사 시간 조회 오류')
+                elif status == 'processing':
+                    st.info('수노에서 가사 시간을 분석 중입니다. 잠시 후 조회 버튼을 다시 누르세요.')
+                elif status == 'unavailable':
+                    st.warning('수노에서 가사 시간 정보를 제공할 수 없습니다. 이 곡은 반복 조회하지 마세요.')
+                elif status == 'complete':
+                    words = payload.get('words',[])
+                    rows = alignment_rows(words) if isinstance(words,list) else []
+                    st.success(f'가사 시간 분석 완료 · 유효 단어 {len(rows)}개')
+                    if rows:
+                        estimated = sum(x['estimated'] for x in rows)
+                        st.caption(f'추정 시간 단어: {estimated}개 / 변환 제외 항목: {len(words)-len(rows)}개')
+                        st.dataframe([{'가사':r['word'],'시작(초)':round(r['start'],3),'종료(초)':round(r['end'],3),'시간': '추정' if r['estimated'] else '제공'} for r in rows], hide_index=True, use_container_width=True, height=240)
+                        srt=make_srt(rows)
+                        if srt:
+                            st.text_area('자막 미리보기 (SRT)', srt, height=180, disabled=True, key=f'srt_preview_{selected}')
+                            st.download_button('SRT 자막 파일 저장', srt.encode('utf-8-sig'), file_name='suno_lyrics.srt', mime='application/x-subrip', key='save_alignment_srt')
+                            st.caption('단어 시간으로 짧은 문구를 묶은 시험 자막입니다. 실제 영상에서 싱크 확인이 필요합니다.')
+                    else:
+                        st.warning('시간 변환에 사용할 단어가 없습니다. 반주곡이거나 응답 필드 형식이 다른 경우입니다.')
+                else:
+                    st.warning('가사 시간 응답 형식을 확인해야 합니다.')
+                if st.checkbox('가사 시간 응답 세부 정보 보기', key='show_alignment_details'):
+                    st.json(safe_usage(data), expanded=False)
     with st.expander('관리자 통신 진단'):
         st.code('\n'.join(st.session_state.get('rpc_trace',[])[-40:]) or '통신 기록 없음', language=None)
     st.stop()
