@@ -1,3 +1,4 @@
+import json
 import base64
 import hashlib
 import hmac
@@ -17,9 +18,68 @@ SCOPE = 'library:read'
 def pending_store():
     return {}, threading.Lock()
 
+def list_mcp_tools(token):
+    headers = {'Authorization': 'Bearer '+token, 'Accept': 'application/json, text/event-stream', 'Content-Type': 'application/json'}
+    def rpc(method, params=None, request_id=None):
+        payload = {'jsonrpc':'2.0','method':method}
+        if params is not None:
+            payload['params'] = params
+        if request_id is not None:
+            payload['id'] = request_id
+        with requests.post(RESOURCE, json=payload, headers=headers, timeout=(8,20), allow_redirects=False, stream=True) as r:
+            st.write(f'{method}: HTTP {r.status_code}')
+            if r.status_code not in (200, 202, 204):
+                raise ValueError(f'HTTP {r.status_code}')
+            if method == 'initialize' and r.headers.get('Mcp-Session-Id'):
+                headers['Mcp-Session-Id'] = r.headers['Mcp-Session-Id']
+            if request_id is None:
+                return {}
+            if 'text/event-stream' in r.headers.get('Content-Type','').lower():
+                chunks = []
+                started = time.monotonic()
+                for line in r.iter_lines(chunk_size=1024):
+                    if time.monotonic()-started > 45:
+                        raise ValueError('SSE timeout')
+                    if line.startswith(b'data:'):
+                        chunks.append(line[5:].lstrip())
+                    elif not line and chunks:
+                        msg = json.loads(b'\n'.join(chunks))
+                        chunks = []
+                        if isinstance(msg,dict) and msg.get('id') == request_id:
+                            break
+                else:
+                    raise ValueError('SSE response missing')
+            else:
+                msg = r.json()
+            if not isinstance(msg,dict) or msg.get('id') != request_id or 'result' not in msg:
+                if isinstance(msg,dict) and isinstance(msg.get('error'),dict):
+                    st.write('JSON-RPC 오류 코드:', msg['error'].get('code'))
+                raise ValueError('RPC response invalid')
+            return msg['result']
+    init = rpc('initialize', {'protocolVersion':'2025-06-18','capabilities':{},'clientInfo':{'name':'Music Video Maker MCP Test','version':'1.0'}}, 1)
+    version = init.get('protocolVersion')
+    if version not in ('2024-11-05','2025-03-26','2025-06-18','2025-11-25'):
+        raise ValueError('Unsupported protocol version')
+    headers['MCP-Protocol-Version'] = version
+    st.write('MCP 프로토콜:', version)
+    rpc('notifications/initialized')
+    tools = []
+    cursor = None
+    seen = set()
+    for i in range(10):
+        result = rpc('tools/list', {'cursor':cursor} if cursor else {}, i+2)
+        tools.extend(result.get('tools', []))
+        cursor = result.get('nextCursor')
+        if not cursor:
+            return tools
+        if cursor in seen:
+            break
+        seen.add(cursor)
+    raise ValueError('Pagination limit')
+
 st.set_page_config(page_title='Suno MCP 연결 테스트', page_icon='🎵')
 st.title('🎵 Suno MCP 연결 테스트')
-st.info('4단계: 수노 로그인 및 읽기 권한 인증. 음악 생성이나 결제 요청은 하지 않습니다.')
+st.info('5단계: 인증된 MCP 기능 목록 조회. 음악 생성이나 결제 요청은 하지 않습니다.')
 password = st.secrets.get('SUNO_TEST_PASSWORD', '')
 if not isinstance(password, str) or len(password) < 12:
     st.error('기존 SUNO_TEST_PASSWORD 설정을 확인하세요.')
@@ -60,6 +120,17 @@ if 'code' in st.query_params or 'error' in st.query_params:
 
 if st.session_state.get('suno_auth_ok'):
     st.success('수노 OAuth 로그인 및 액세스 토큰 발급 성공! 음악 생성 권한은 아직 확인하지 않았습니다.')
+    if st.button('수노 MCP 기능 목록 조회', type='primary'):
+        try:
+            tools = list_mcp_tools(st.session_state['suno_access_token'])
+            st.success(f'MCP 기능 목록 조회 성공: {len(tools)}개')
+            for tool in tools:
+                with st.expander(str(tool.get('name','이름 없음'))):
+                    st.text(str(tool.get('description','')))
+                    st.json(tool.get('inputSchema', {}))
+            st.info('목록 조회만 완료했습니다. 실제 기능 실행이나 음악 생성 권한은 검증하지 않았습니다.')
+        except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError):
+            st.error('MCP 조회 실패. 위 HTTP 응답을 확인하세요. 토큰과 응답 본문은 표시하지 않습니다.')
     if st.button('테스트 인증 정보 지우기'):
         st.session_state.pop('suno_access_token', None)
         st.session_state.pop('suno_auth_ok', None)
