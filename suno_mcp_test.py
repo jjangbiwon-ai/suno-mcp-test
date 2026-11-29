@@ -262,18 +262,20 @@ def normalized_lyric(text):
     return ''.join(c for c in unicodedata.normalize('NFKC', text).casefold() if c.isalnum())
 
 
-def lyric_line_cues(rows, lyrics):
-    # Match original lyric lines against the timed character stream. Never
-    # insert spaces between Korean syllables or invent missing timestamps.
+def lyric_lines(lyrics):
     if not isinstance(lyrics, str):
-        return [], '원본 가사를 찾지 못했습니다.'
-    lines = []
-    for raw in lyrics.splitlines():
-        line = re.sub(r'\[[^\]\n]*\]', '', raw).strip()
-        if normalized_lyric(line):
-            lines.append(line)
+        return []
+    return [line for raw in lyrics.splitlines()
+            if normalized_lyric(line := re.sub(r'\[[^\]\n]*\]', '', raw).strip())]
+
+
+def lyric_line_cues(rows, lyrics):
+    # Match the original lines to the timed syllables, tolerating extra sung
+    # material and small internal text differences. Never invent timestamps.
+    from difflib import SequenceMatcher
+    lines = lyric_lines(lyrics)
     if not lines:
-        return [], '원본 가사에 자막으로 사용할 문장이 없습니다.'
+        return [], '원본 가사를 찾지 못했습니다.'
     chars, owners = [], []
     in_tag = False
     for row in rows:
@@ -290,30 +292,51 @@ def lyric_line_cues(rows, lyrics):
         owners.extend([row] * len(token))
     actual = ''.join(chars)
     expected = ''.join(normalized_lyric(line) for line in lines)
-    # Align minor differences without fabricating time boundaries.
-    from difflib import SequenceMatcher
     mapping = {}
     for block in SequenceMatcher(None, expected, actual, autojunk=False).get_matching_blocks():
         for k in range(block.size):
             mapping[block.a+k] = block.b+k
-    cues, pos = [], 0
+    cues, pos, skipped, approximate = [], 0, 0, 0
     for line in lines:
         n = len(normalized_lyric(line))
         indexes = [mapping[i] for i in range(pos,pos+n) if i in mapping]
         pos += n
-        if len(indexes) < n or not indexes or indexes[-1]-indexes[0]+1 != n:
-            return [], '일부 가사의 시간 정보가 달라 자막 확정을 보류했습니다. 원본 가사는 아래에서 확인할 수 있습니다.'
+        if not indexes or len(indexes)/n < .85 or indexes[-1]-indexes[0]+1 > max(n+3, n*1.3):
+            skipped += 1
+            continue
         group = [owners[i] for i in indexes]
-        cues.append({'text':line, 'start':group[0]['start'], 'end':max(x['end'] for x in group)})
-    if len(mapping) != len(actual):
-        return [], '시간 정보에 원본과 다른 가사가 포함되어 자막 확정을 보류했습니다.'
+        start, end = group[0]['start'], max(x['end'] for x in group)
+        if cues and start <= cues[-1]['start']:
+            skipped += 1
+            continue
+        if len(indexes) != n or indexes[-1]-indexes[0]+1 != n or any(x['estimated'] for x in group):
+            approximate += 1
+        cues.append({'text':line, 'start':start, 'end':end})
+    valid = []
     for i, cue in enumerate(cues):
         if i+1 < len(cues):
             cue['end'] = min(cue['end'], cues[i+1]['start'])
-        if round(cue['end']*1000) <= round(cue['start']*1000):
-            return [], '문장 시간 경계가 겹쳐 안전하게 변환할 수 없습니다.'
-    return cues, None
+        if round(cue['end']*1000) > round(cue['start']*1000):
+            valid.append(cue)
+        else:
+            skipped += 1
+    if not valid or len(valid)/len(lines) < .8:
+        return [], '가사와 시간 정보의 일치율이 낮아 자막을 확정할 수 없습니다.'
+    notes = []
+    if skipped:
+        notes.append(f'시간을 확인하지 못한 {skipped}문장은 자막에서 제외됩니다.')
+    if approximate:
+        notes.append(f'{approximate}문장은 일부 음절이 달라 실제 영상에서 싱크 확인이 필요합니다.')
+    if len(mapping) != len(actual) and not notes:
+        notes.append('원본 가사에 없는 추가 음절은 자막에 넣지 않았습니다.')
+    return valid, ' '.join(notes) or None
 
+
+def show_lyric_preview(lines):
+    from html import escape
+    if lines:
+        html = '<div style="background:white;color:#222;padding:12px;border:1px solid #C7A9E2;border-radius:8px;line-height:1.8;overflow-wrap:anywhere;max-height:320px;overflow-y:auto">' + '<br>'.join(escape(line) for line in lines) + '</div>'
+        st.markdown(html, unsafe_allow_html=True)
 
 def make_srt(cues):
     return '\n\n'.join(f"{i}\n{srt_timestamp(c['start'])} --> {srt_timestamp(c['end'])}\n{c['text']}" for i,c in enumerate(cues,1)) + ('\n' if cues else '')
@@ -347,7 +370,7 @@ st.markdown("""<style>
 [data-testid="stMultiSelect"] [data-baseweb="select"]:focus-within > div, [data-testid="stTextInput"] [data-baseweb="input"]:focus-within {border-color:#8739C5 !important;}
 </style>""", unsafe_allow_html=True)
 st.markdown('<h3 style="color:#C00000;text-align:center;font-weight:800;font-size:20px;margin:0">🎵 AI 자동 뮤직비디오 제작기</h3><p style="color:#003399;text-align:center;font-weight:700;font-size:14px">원클릭으로 완성하는 나만의 뮤직비디오</p>', unsafe_allow_html=True)
-st.caption('10단계 · 문장형 가사 자막 테스트')
+st.caption('10단계 · 간편 가사 자막 테스트')
 password = st.secrets.get('SUNO_TEST_PASSWORD', '')
 if not isinstance(password, str) or len(password) < 12:
     st.error('기존 SUNO_TEST_PASSWORD 설정을 확인하세요.')
@@ -641,7 +664,7 @@ if st.session_state.get('suno_auth_ok'):
             original_lyrics = next((v for v in find_values(chosen,'lyrics') if isinstance(v,str) and v.strip()), '')
             if original_lyrics:
                 st.markdown('**원본 가사 미리보기**')
-                st.text(original_lyrics)
+                show_lyric_preview(lyric_lines(original_lyrics))
             if st.button('가사 자막 자동 생성', type='primary', key='alignment_query'):
                 last = st.session_state.get('alignment_checked_at',0)
                 if time.monotonic()-last < 3:
@@ -674,15 +697,20 @@ if st.session_state.get('suno_auth_ok'):
                     if rows:
                         lyrics = next((v for v in find_values(chosen,'lyrics') if isinstance(v,str) and v.strip()), '')
                         cues, problem = lyric_line_cues(rows, lyrics)
-                        if problem:
-                            st.warning(problem)
+                        if not cues:
+                            st.warning(problem or '가사 시간 정보를 확인할 수 없습니다.')
                             st.session_state.pop('confirmed_srt',None)
                             st.session_state.pop('confirmed_srt_clip',None)
                         else:
                             srt = make_srt(cues)
                             st.success(f'가사 자막 생성 완료 · {len(cues)}문장')
+                            if problem:
+                                st.warning(problem)
+                            st.markdown('**생성된 자막 미리보기**')
+                            show_lyric_preview([c['text'] for c in cues])
                             confirmed = st.session_state.get('confirmed_srt_clip') == selected and st.session_state.get('confirmed_srt') == srt
-                            if st.button('✓ 자막 확정 완료' if confirmed else '자막 확정', key='subtitle_confirmed' if confirmed else 'subtitle_confirm', disabled=confirmed):
+                            label = '✓ 자막 확정 완료' if confirmed else ('확인한 자막 확정' if problem else '자막 확정')
+                            if st.button(label, key='subtitle_confirmed' if confirmed else 'subtitle_confirm', disabled=confirmed):
                                 st.session_state['confirmed_srt'] = srt
                                 st.session_state['confirmed_srt_clip'] = selected
                                 st.rerun()
@@ -690,18 +718,10 @@ if st.session_state.get('suno_auth_ok'):
                                 st.success('선택한 노래의 자막 확정 완료')
                                 st.download_button('SRT 자막 파일 저장', srt.encode('utf-8-sig'), file_name='suno_lyrics.srt', mime='application/x-subrip', key='save_alignment_srt')
                             st.caption('실제 음악과 자막의 싱크는 영상 제작 시 확인합니다.')
-                        if st.checkbox('관리자용 시간 분석표 보기', value=False, key='alignment_detail_table_v2'):
-                            estimated = sum(x['estimated'] for x in rows)
-                            st.caption(f'유효 시간 항목: {len(rows)}개 / 추정: {estimated}개 / 제외: {len(words)-len(rows)}개')
-                            st.dataframe([{'가사':r['word'],'시작(초)':round(r['start'],3),'종료(초)':round(r['end'],3),'시간':'추정' if r['estimated'] else '제공'} for r in rows], hide_index=True, use_container_width=True, height=240)
-                            if cues:
-                                st.code(make_srt(cues), language=None)
                     else:
                         st.warning('시간 변환에 사용할 가사가 없습니다.')
                 else:
                     st.warning('가사 시간 응답 형식을 확인해야 합니다.')
-                if st.checkbox('가사 시간 응답 세부 정보 보기', key='show_alignment_details'):
-                    st.json(safe_usage(data), expanded=False)
     with st.expander('관리자 통신 진단'):
         st.code('\n'.join(st.session_state.get('rpc_trace',[])[-40:]) or '통신 기록 없음', language=None)
     st.stop()
