@@ -1,4 +1,5 @@
 import json
+import re
 import base64
 import hashlib
 import hmac
@@ -13,6 +14,31 @@ BASE = 'https://studio-api-prod.suno.com/api/v2/external/oauth'
 CALLBACK = 'https://jjangbiwon-suno-test.streamlit.app/'
 RESOURCE = 'https://api.suno.com/mcp'
 SCOPE = 'library:read'
+KNOWN_SCOPES = {'api:v0','credits:spend','download','library:read','library:search','library:write','offline_access','profile:read','read_profile','read_music','generate_music','create:generate','create:read','create:search','create:playback','profile:write','create:upload','catalog:read','catalog:sync','catalog:link','studio:write','telemetry:write','session:create'}
+KNOWN_ERRORS = {'invalid_token','insufficient_scope','invalid_request','unauthorized','access_denied','invalid_client','invalid_grant','invalid_scope','authentication_required','forbidden','unauthorized_client'}
+
+def safe_scopes(value):
+    if not isinstance(value, str):
+        return '미제공'
+    parts = value.split()
+    known = [part for part in parts if part in KNOWN_SCOPES]
+    return ', '.join(known) + (' (기타 권한 생략)' if len(known) != len(parts) else '') if parts else '미제공'
+
+def auth_diagnostic(response):
+    header = response.headers.get('WWW-Authenticate', '')
+    st.write('인증 응답 헤더 존재:', '있음' if header else '없음')
+    if header:
+        st.write('Bearer 인증 요구:', '있음' if re.search(r'\bBearer\b', header, re.I) else '없음')
+        for field in ('error', 'scope'):
+            match = re.search(r'(?:^|[ ,])'+field+r'\s*=\s*(?:"([^"]*)"|([^,\s]+))', header, re.I)
+            value = (match.group(1) or match.group(2) or '') if match else ''
+            if field == 'error':
+                st.write('서버 인증 오류 코드:', value if value in KNOWN_ERRORS else ('기타 코드 (보안상 생략)' if value else '미제공'))
+            else:
+                st.write('서버 요구 권한:', safe_scopes(value))
+    # Never display raw headers, token, error descriptions or body.
+    st.caption('원본 인증 헤더와 토큰은 표시하지 않습니다.')
+
 
 @st.cache_resource
 def pending_store():
@@ -29,6 +55,8 @@ def list_mcp_tools(token):
         with requests.post(RESOURCE, json=payload, headers=headers, timeout=(8,20), allow_redirects=False, stream=True) as r:
             st.write(f'{method}: HTTP {r.status_code}')
             if r.status_code not in (200, 202, 204):
+                if r.status_code in (401, 403):
+                    auth_diagnostic(r)
                 raise ValueError(f'HTTP {r.status_code}')
             if method == 'initialize' and r.headers.get('Mcp-Session-Id'):
                 headers['Mcp-Session-Id'] = r.headers['Mcp-Session-Id']
@@ -79,7 +107,7 @@ def list_mcp_tools(token):
 
 st.set_page_config(page_title='Suno MCP 연결 테스트', page_icon='🎵')
 st.title('🎵 Suno MCP 연결 테스트')
-st.info('5단계: 인증된 MCP 기능 목록 조회. 음악 생성이나 결제 요청은 하지 않습니다.')
+st.info('5단계 보완: MCP 인증 오류 진단 및 기능 목록 조회. 음악 생성이나 결제 요청은 하지 않습니다.')
 password = st.secrets.get('SUNO_TEST_PASSWORD', '')
 if not isinstance(password, str) or len(password) < 12:
     st.error('기존 SUNO_TEST_PASSWORD 설정을 확인하세요.')
@@ -111,7 +139,13 @@ if 'code' in st.query_params or 'error' in st.query_params:
             r = requests.post(BASE+'/token/', data={'grant_type':'authorization_code','client_id':item['client_id'],'code':code,'code_verifier':item['verifier'],'redirect_uri':CALLBACK,'resource':RESOURCE}, headers={'Accept':'application/json'}, timeout=(8,20), allow_redirects=False)
             st.write('토큰 발급 HTTP 응답:', r.status_code)
             if r.status_code == 200 and r.json().get('access_token'):
-                st.session_state['suno_access_token'] = r.json()['access_token']
+                token_data = r.json()
+                st.session_state['suno_access_token'] = token_data['access_token']
+                st.session_state['suno_granted_scope'] = safe_scopes(token_data.get('scope'))
+                token_type = token_data.get('token_type', '')
+                st.session_state['suno_token_type'] = 'Bearer' if isinstance(token_type, str) and token_type.lower() == 'bearer' else ('미제공' if not token_type else '기타 유형')
+                lifetime = token_data.get('expires_in')
+                st.session_state['suno_token_lifetime'] = lifetime if type(lifetime) in (int, float) and 0 <= lifetime <= 31536000 else None
                 st.session_state['suno_auth_ok'] = True
             else:
                 st.error('토큰 발급 실패. 응답 본문은 보안상 표시하지 않습니다.')
@@ -120,7 +154,12 @@ if 'code' in st.query_params or 'error' in st.query_params:
 
 if st.session_state.get('suno_auth_ok'):
     st.success('수노 OAuth 로그인 및 액세스 토큰 발급 성공! 음악 생성 권한은 아직 확인하지 않았습니다.')
-    if st.button('수노 MCP 기능 목록 조회', type='primary'):
+    st.write('요청 권한:', SCOPE)
+    st.write('토큰 응답의 권한:', st.session_state.get('suno_granted_scope', '미제공'))
+    st.write('토큰 유형:', st.session_state.get('suno_token_type', '미제공'))
+    lifetime = st.session_state.get('suno_token_lifetime')
+    st.write('발급 시 토큰 유효기간(초):', lifetime if lifetime is not None else '미제공')
+    if st.button('수노 MCP 기능 목록 조회 및 오류 진단', type='primary'):
         try:
             tools = list_mcp_tools(st.session_state['suno_access_token'])
             st.success(f'MCP 기능 목록 조회 성공: {len(tools)}개')
