@@ -13,7 +13,7 @@ import streamlit as st
 BASE = 'https://studio-api-prod.suno.com/api/v2/external/oauth'
 CALLBACK = 'https://jjangbiwon-suno-test.streamlit.app/'
 RESOURCE = 'https://api.suno.com/mcp'
-SCOPE = 'api:v0 library:read profile:read library:write credits:spend offline_access'
+SCOPE = 'api:v0 library:read profile:read library:write credits:spend offline_access download'
 KNOWN_SCOPES = {'api:v0','credits:spend','download','library:read','library:search','library:write','offline_access','profile:read','read_profile','read_music','generate_music','create:generate','create:read','create:search','create:playback','profile:write','create:upload','catalog:read','catalog:sync','catalog:link','studio:write','telemetry:write','session:create'}
 KNOWN_ERRORS = {'invalid_token','insufficient_scope','invalid_request','unauthorized','access_denied','invalid_client','invalid_grant','invalid_scope','authentication_required','forbidden','unauthorized_client'}
 
@@ -67,7 +67,7 @@ def remember_token(data, client_id, previous_refresh=None):
     st.session_state['suno_auth_ok'] = True
 
 def clear_auth():
-    for key in ('suno_access_token','suno_refresh_token','suno_token_client','suno_expires_at','suno_auth_ok','suno_granted_scope','suno_requested_scope','suno_token_lifetime','usage_result','tool_list_result','preview_results','selected_clip','login_url_scope_v7_generation','refresh_status'):
+    for key in ('suno_access_token','suno_refresh_token','suno_token_client','suno_expires_at','suno_auth_ok','suno_granted_scope','suno_requested_scope','suno_token_lifetime','usage_result','tool_list_result','preview_results','selected_clip','login_url_scope_v7_generation','refresh_status','download_result','download_clip'):
         st.session_state.pop(key, None)
 
 def refresh_access():
@@ -97,8 +97,8 @@ def current_token():
     return st.session_state['suno_access_token']
 
 def list_mcp_tools(token=None, usage=False, tool_name=None, arguments=None):
-    # This build only permits read-only MCP calls, so one retry cannot create songs.
-    if tool_name not in (None, 'audio-retrieve'):
+    # No generation or credit-confirming downloads are permitted in this build.
+    if tool_name not in (None, 'audio-retrieve', 'audio-download') or (tool_name == 'audio-download' and (arguments or {}).get('confirm') is not False):
         raise ValueError('Read-only build')
     try:
         return _list_mcp_tools(current_token(), usage, tool_name, arguments)
@@ -114,7 +114,7 @@ def _list_mcp_tools(token, usage=False, tool_name=None, arguments=None):
         if request_id is not None:
             payload['id'] = request_id
         with requests.post(RESOURCE, json=payload, headers=headers, timeout=(8,65), allow_redirects=False, stream=True) as r:
-            st.write(f'{method}: HTTP {r.status_code}')
+            st.session_state.setdefault('rpc_trace', []).append(f'{method}: HTTP {r.status_code}')
             if r.status_code not in (200, 202, 204):
                 if r.status_code in (401, 403):
                     auth_diagnostic(r)
@@ -152,7 +152,7 @@ def _list_mcp_tools(token, usage=False, tool_name=None, arguments=None):
     if version not in ('2024-11-05','2025-03-26','2025-06-18','2025-11-25'):
         raise ValueError('Unsupported protocol version')
     headers['MCP-Protocol-Version'] = version
-    st.write('MCP 프로토콜:', version)
+    st.session_state.setdefault('rpc_trace', []).append(f'MCP 프로토콜: {version}')
     rpc('notifications/initialized')
     if tool_name is not None:
         return rpc('tools/call', {'name':tool_name,'arguments':arguments or {}}, 2)
@@ -217,16 +217,23 @@ def safe_media_url(value):
     except ValueError:
         return False
 
-st.set_page_config(page_title='Suno MCP 연결 테스트', page_icon='🎵')
+st.set_page_config(page_title='AI 자동 뮤직비디오 제작기', page_icon='🎵')
 st.markdown("""<style>
 [data-testid="stMainBlockContainer"], .block-container {max-width:380px; padding:4.5rem 0.8rem 2rem; margin:auto;}
-[data-testid="stExpander"] {background:#f2e8ff; border:1px solid #ceb3e7; border-radius:9px;}
+[data-testid="stExpander"] {background:#F0E6FC; border:1px solid #C7A9E2; border-radius:9px;}
 [data-testid="stExpander"] summary {padding:8px 10px; color:#380070; font-weight:700;}
 [data-testid="stExpander"] summary p {color:#380070; font-weight:700; font-size:0.9rem;}
+[data-testid="stAppViewContainer"] {background:#FAF6FF;}
+[data-testid="stExpander"] details, [data-testid="stExpander"] summary, [data-testid="stExpanderDetails"] {background:#F0E6FC !important;}
+[data-testid="stExpander"] [data-testid="stMarkdownContainer"] p, [data-testid="stExpander"] label p {color:#222222;}
+[data-testid="stExpander"] summary p {color:#380070 !important;}
+[data-testid="stTextInput"] input, [data-testid="stTextArea"] textarea {background:white !important;color:#222222 !important; -webkit-text-fill-color:#222222 !important;}
 .stButton button, .stLinkButton a {width:100%;}
+.stButton button[kind="primary"] {background:#C52635;color:white;border-color:#C52635;}
+
 </style>""", unsafe_allow_html=True)
-st.markdown('### 🎵 Suno MCP 연결 테스트')
-st.caption('8단계 · 인증 자동 갱신 및 음악 조회')
+st.markdown('<h3 style="color:#C00000;text-align:center;font-weight:800;font-size:20px;margin:0">🎵 AI 자동 뮤직비디오 제작기</h3><p style="color:#003399;text-align:center;font-weight:700;font-size:14px">원클릭으로 완성하는 나만의 뮤직비디오</p>', unsafe_allow_html=True)
+st.caption('9단계 · MP3 음원 가져오기 테스트')
 password = st.secrets.get('SUNO_TEST_PASSWORD', '')
 if not isinstance(password, str) or len(password) < 12:
     st.error('기존 SUNO_TEST_PASSWORD 설정을 확인하세요.')
@@ -371,7 +378,7 @@ if st.session_state.get('suno_auth_ok'):
             st.write('상태:', status or '미제공')
             duration = get('duration')
             if duration is not None:
-                st.write('재생시간(초):', duration)
+                st.write('재생시간:', f'{int(duration)//60}분 {int(duration)%60}초' if isinstance(duration,(int,float)) and duration>=0 else str(duration))
             song_url = get('song_url')
             if safe_media_url(song_url):
                 st.link_button(f'수노에서 노래 {index} 재생', song_url)
@@ -394,12 +401,53 @@ if st.session_state.get('suno_auth_ok'):
             chosen = st.radio('최종 사용할 노래', ready, format_func=lambda x: f'노래 {ids.index(x)+1}', key='step8_pick')
             if st.button('선택한 노래 확정'):
                 st.session_state['selected_clip'] = chosen
+                st.session_state.pop('download_result',None)
+                st.session_state.pop('download_clip',None)
             if st.session_state.get('selected_clip') in ready:
                 st.success(f'노래 {ids.index(st.session_state["selected_clip"])+1} 선택 완료')
     with st.expander('06. MP3 음원 가져오기'):
-        st.caption('음악 선택 확인 후 공식 다운로드 기능을 검증합니다. 이번 단계에서는 실행하지 않습니다.')
+        st.caption('선택한 노래의 공식 MP3 다운로드 가능 여부를 확인합니다. 추가 크레딧 차감은 승인하지 않습니다.')
+        selected = st.session_state.get('selected_clip')
+        if not valid_clip_id(selected):
+            st.info('05번에서 노래 조회 후 선택한 노래를 확정하세요.')
+        else:
+            st.success('선택한 노래 연결 완료')
+            if st.button('MP3 음원 가져오기', type='primary', key='download_mp3'):
+                st.session_state.pop('download_result',None)
+                st.session_state.pop('download_clip',None)
+                try:
+                    result = list_mcp_tools(tool_name='audio-download', arguments={'id':selected,'format':'mp3','confirm':False})
+                    st.session_state['download_result'] = result
+                    st.session_state['download_clip'] = selected
+                except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError):
+                    st.error('다운로드 조회 실패. 인증 및 진단 정보를 확인하세요.')
+            result = st.session_state.get('download_result') if st.session_state.get('download_clip') == selected else None
+            if result is not None:
+                data = unpack_result(result)
+                status = next(find_values(data,'status'),None)
+                reason = next(find_values(data,'reason'),None)
+                code = next(find_values(data,'code'),None)
+                markers = {str(v) for k in ('status','reason','code','error') for v in find_values(data,k)}
+                url = next((u for u in find_values(data,'url') if safe_media_url(u)),None)
+                if 'requires_credit' in markers or any(v is True for v in find_values(data,'requires_credit')):
+                    st.warning('다운로드 크레딧 사용이 필요합니다. 이번 테스트에서는 차감하지 않습니다.')
+                elif status == 'processing':
+                    st.info('수노에서 파일 준비 중입니다. 잠시 후 MP3 음원 가져오기를 다시 누르세요.')
+                elif result.get('isError') or markers.intersection({'quota_exhausted','insufficient_credits','no_permission','plan_required','feature_not_on_plan','daily_limit_exceeded','rate_limited'}):
+                    st.error('수노에서 다운로드를 허용하지 않았습니다. 진단 정보를 확인하세요.')
+                elif url:
+                    st.success('공식 MP3 다운로드 주소 수신 성공')
+                    st.audio(url, format='audio/mpeg')
+                    st.link_button('MP3 파일 열기 / 저장',url)
+                    st.caption('실제 재생과 저장 여부를 확인하세요. 영상 합성용 파일 저장은 후속 통합 단계에서 진행합니다.')
+                else:
+                    st.warning('다운로드 주소가 없거나 허용된 수노 도메인이 아닙니다. 진단 정보를 확인하세요.')
+                st.json(safe_usage(data), expanded=False)
+
     with st.expander('07. 가사 자막 자동 싱크'):
         st.caption('가사 시간 정보 조회는 다음 단계에서 검증합니다.')
+    with st.expander('관리자 통신 진단'):
+        st.code('\n'.join(st.session_state.get('rpc_trace',[])[-40:]) or '통신 기록 없음', language=None)
     st.stop()
 
 client_id = st.session_state.get('registered_client_id') or st.secrets.get('SUNO_CLIENT_ID','')
@@ -434,4 +482,4 @@ if st.button('수노 로그인 링크 준비', type='primary'):
 if st.session_state.get('login_url_scope_v7_generation'):
     st.link_button('수노 공식 로그인 및 연결 승인', st.session_state['login_url_scope_v7_generation'])
     st.caption('10분 이내에 수노 공식 화면에서 승인하세요. 돌아온 화면에서 관리자 암호를 다시 입력할 수 있습니다. 서버가 재시작하면 새 링크가 필요합니다.')
-st.caption('offline_access 권한을 추가합니다. 기존 클라이언트가 갱신을 지원하지 않으면 재등록 검토가 필요합니다. 신규 음악 생성 및 다운로드는 실행하지 않습니다.')
+st.caption('download 권한을 추가합니다. 신규 음악 생성과 다운로드 크레딧 승인 요청은 실행하지 않습니다.')
